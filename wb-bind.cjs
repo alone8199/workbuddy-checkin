@@ -186,6 +186,7 @@ async function push(rec, target) {
       refreshToken: rec.refreshToken,
       domain: rec.domain,
       expiresAt: rec.expiresAt,
+      refreshExpiresAt: rec.refreshExpiresAt,
       client: 'wb-bind/' + os.hostname(),
     }),
   });
@@ -203,7 +204,8 @@ function describe(rec) {
     `域      : ${rec.domain}`,
     `到期     : ${rec.expiresAt ? new Date(rec.expiresAt).toLocaleString('zh-CN', { hour12: false }) : '未知'}`
       + (left != null ? `（剩 ${Math.max(0, left)} 天）` : ''),
-    `refresh  : ${rec.refreshToken ? '已取得（' + Math.floor(rec.refreshToken.length / 10) + ' 字符量级）' : '无'}`,
+    `refresh  : ${rec.refreshToken ? '已取得' : '无'}`
+      + (rec.refreshExpiresAt ? `，续期权到期 ${new Date(rec.refreshExpiresAt).toLocaleString('zh-CN', { hour12: false })}` : ''),
   ];
   return lines.join('\n');
 }

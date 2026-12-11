@@ -489,7 +489,7 @@ body{
     <div class="cell"><div class="k">连续签到</div><div class="v"><span id="streak">—</span><em>天</em></div></div>
     <div class="cell"><div class="k">活动累计</div><div class="v"><span id="actsum">—</span><em>分</em></div></div>
     <div class="cell"><div class="k">今日获得</div><div class="v"><span id="tcredit">—</span><em>分</em></div></div>
-    <div class="cell"><div class="k">凭据剩余</div><div class="v"><span id="exp">—</span><em>天</em></div>
+    <div class="cell"><div class="k">令牌剩余</div><div class="v"><span id="exp">—</span><em>天</em></div>
       <div class="track" id="expTrack"><i id="expBar"></i></div></div>
   </section>
 
@@ -700,18 +700,18 @@ function load(){
       $('lkBtn').textContent = '连接账号';
     } else {
       var left = lk.expiresAt ? Math.max(0, Math.floor((lk.expiresAt - Date.now()) / 864e5)) : null;
-      var when = lk.syncedAt
-        ? new Date(lk.syncedAt).toLocaleString('zh-CN', {hour12:false, month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'})
-        : '—';
       var how = lk.source === 'env' ? 'Secret 兜底'
               : lk.authSource === 'refresh' ? '自动续期'
               : lk.authSource === 'qr' ? '扫码授权'
               : '本地自动同步';
-      dot.className = 'ldot ' + (lk.needAuth || (left != null && left <= 3) ? 'warn' : 'ok');
+      var rtLeft = lk.refreshExpiresAt
+        ? Math.max(0, Math.floor((lk.refreshExpiresAt - Date.now()) / 864e5)) : null;
+      dot.className = 'ldot ' + (lk.needAuth || (rtLeft != null && rtLeft <= 3) ? 'warn' : 'ok');
       $('lkTitle').textContent = lk.needAuth ? '需要重新授权' : '账号已连接';
       $('lkSub').textContent = how
         + (lk.account ? ' · ' + lk.account : '')
-        + ' · 同步于 ' + when + (left != null ? ' · 凭据剩 ' + left + ' 天' : '');
+        + (left != null ? ' · 令牌 ' + left + ' 天' : '')
+        + (rtLeft != null ? ' / 续期权 ' + rtLeft + ' 天，到期自动续' : ' · 到期自动续期');
       $('lkBtn').textContent = '重新授权';
       $('lkBtn').disabled = false;
     }
@@ -952,6 +952,7 @@ export default {
         domain: body.domain || 'www.workbuddy.cn',
         refreshToken: body.refreshToken || '',
         expiresAt,
+        refreshExpiresAt: Number(body.refreshExpiresAt) || 0,
         syncedAt: Date.now(),
         client: String(body.client || '').slice(0, 40),
       };
@@ -987,6 +988,7 @@ export default {
           account: cred.account || '',
           domain: cred.domain || 'www.workbuddy.cn',
           expiresAt: cred.expiresAt || tokenExp(cred.accessToken),
+          refreshExpiresAt: cred.refreshExpiresAt || 0,
           syncedAt: cred.syncedAt || 0,
           needAuth: !!cred.needAuth,
         },

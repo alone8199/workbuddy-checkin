@@ -119,7 +119,9 @@ npm run deploy
 
 打开面板，点「账号连接」那一行的 **连接账号**：会弹出 WorkBuddy 官方登录页（`www.workbuddy.cn/login?platform=workbuddy&state=…`），扫码或登录后，面板自动轮询并完成绑定，绿点亮起表示已连接。
 
-绑定后 Worker 持有 `accessToken` + `refreshToken`，**每 28 天到期前会自动续期**（`POST /v2/plugin/auth/token/refresh`，续期会轮换 refreshToken，Worker 会立刻回写 KV），不需要你定期操作。
+绑定后 Worker 持有 `accessToken` + `refreshToken`，并在到期前 3 天自动续期（`POST /v2/plugin/auth/token/refresh`，续期会轮换 refreshToken，Worker 会立刻回写 KV），不需要你定期操作。
+
+关于「凭据多久」：这个账号实测 **accessToken 28 天、refreshToken 30 天**（`expiresIn = 2419200` / `refreshExpiresIn = 2591999`），不是一年。真正让它长期有效的是续期：每次续期都会重新签发 28 天 / 30 天的双令牌，只要在 30 天窗口内续一次，链路就不会断。桌面端之所以「一年不用登录」，是它一直在后台续期，而不是单张令牌有一年寿命。
 
 不想用扫码、或者想沿用本机客户端已登录的会话，可以用本地脚本（离线解密客户端凭据后推送，不重启客户端）：
 
