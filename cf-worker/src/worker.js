@@ -12,6 +12,9 @@ import { runCheckin, fetchStatus, fetchBalance, tokenExp } from './checkin.js';
 const LOG_KEY = 'checkin.log';
 const CRED_KEY = 'credentials';
 const MAX_LOG_LINES = 200;
+const PLUGIN_HOST = 'https://www.workbuddy.cn';
+const PLUGIN_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 function nowCN() {
   // 用北京时间的可读时间戳
@@ -52,6 +55,111 @@ function inferDates(st) {
     out.push(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`);
   }
   return { dates: out.reverse(), inferred: true };
+}
+
+// ---------- 官方插件授权链路（扫码 / 登录页 → 双令牌，Worker 自行续期） ----------
+function pluginHost(env) {
+  return (env.PLUGIN_HOST || PLUGIN_HOST).replace(/\/+$/, '');
+}
+
+// 调用 copilot 插件接口。三件套 X-No-* 用于免鉴权的登录态申请。
+async function pluginFetch(env, path, { method = 'POST', headers = {}, noAuth = false } = {}) {
+  const host = pluginHost(env);
+  const h = {
+    'Content-Type': 'application/json',
+    'User-Agent': PLUGIN_UA,
+    'X-Domain': host.replace(/^https?:\/\//, ''),
+    ...(noAuth
+      ? {
+          'X-No-Authorization': 'true',
+          'X-No-User-Id': 'true',
+          'X-No-Enterprise-Id': 'true',
+          'X-No-Department-Info': 'true',
+        }
+      : {}),
+    ...headers,
+  };
+  const r = await fetch(host + path, {
+    method,
+    headers: h,
+    body: method === 'GET' ? undefined : '{}',
+    signal: AbortSignal.timeout(20000),
+  });
+  const text = await r.text();
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = { code: -1, msg: `HTTP ${r.status} ${text.slice(0, 120)}` };
+  }
+  return { status: r.status, json: body };
+}
+
+function jwtClaims(token) {
+  try {
+    return JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+  } catch {
+    return {};
+  }
+}
+
+// 落盘：新的 accessToken + refreshToken（refresh 会轮换，必须立刻保存）
+async function saveTokens(env, t, extra = {}) {
+  const claims = jwtClaims(t.accessToken);
+  const expiresAt =
+    Number(t.expiresAt) ||
+    (claims.exp ? claims.exp * 1000 : Date.now() + (Number(t.expiresIn) || 0) * 1000);
+  const rec = {
+    uid: String(t.uid || claims.sub || extra.uid || '').trim(),
+    accessToken: t.accessToken,
+    refreshToken: t.refreshToken || '',
+    domain: pluginHost(env).replace(/^https?:\/\//, ''),
+    expiresAt,
+    refreshExpiresAt: Number(t.refreshExpiresIn) || 0,
+    syncedAt: Date.now(),
+    source: extra.source || 'qr',
+    account: extra.account || claims.preferred_username || '',
+  };
+  if (!rec.uid) throw new Error('令牌里没有 uid，无法用于签到接口');
+  await env.LOGS.put(CRED_KEY, JSON.stringify(rec));
+  return rec;
+}
+
+// 距到期 3 天内自动用 refreshToken 换新令牌
+async function refreshCred(env, cred) {
+  if (!cred || !cred.refreshToken) return cred;
+  const left = (Number(cred.expiresAt) || 0) - Date.now();
+  if (left > 3 * 864e5) return cred;
+  const host = pluginHost(env);
+  try {
+    const r = await fetch(host + '/v2/plugin/auth/token/refresh', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Refresh-Token': cred.refreshToken,
+        'X-Auth-Refresh-Source': 'plugin',
+        'X-Domain': host.replace(/^https?:\/\//, ''),
+        'User-Agent': PLUGIN_UA,
+      },
+      body: '{}',
+      signal: AbortSignal.timeout(20000),
+    });
+    const j = await r.json();
+    if (j.code !== 0 || !j.data?.accessToken) {
+      await appendLog(env, `REFRESH_FAIL: code=${j.code} ${j.msg || ''}（需重新授权）`);
+      return { ...cred, needAuth: true };
+    }
+    const saved = await saveTokens(
+      env,
+      { ...j.data, uid: cred.uid, refreshToken: j.data.refreshToken || cred.refreshToken },
+      { source: 'refresh', account: cred.account }
+    );
+    await appendLog(env, 'REFRESH_OK: 令牌已自动续期');
+    return { ...saved, _source: 'kv' };
+  } catch (e) {
+    await appendLog(env, `REFRESH_FAIL: ${e.message}`);
+    return cred;
+  }
 }
 
 // ---------- 凭据：KV（本地自动同步）优先，secret 兜底 ----------
@@ -393,7 +501,7 @@ body{
         <div class="lsub" id="lkSub">读取中…</div>
       </div>
     </div>
-    <button class="lbtn" id="lkBtn" type="button">同步凭据</button>
+    <button class="lbtn" id="lkBtn" type="button">连接账号</button>
   </section>
 
   <section class="sect">
@@ -450,6 +558,9 @@ body{
 var $ = function(id){ return document.getElementById(id); };
 function api(p){
   return fetch(p, {method: p === '/api/checkin' ? 'POST' : 'GET'}).then(function(r){ return r.json(); });
+}
+function post(p){
+  return fetch(p, {method: 'POST'}).then(function(r){ return r.json(); });
 }
 function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
 function fmt(n){ var v = Math.floor(Number(n) || 0); return v.toLocaleString('en-US'); }
@@ -585,16 +696,24 @@ function load(){
     if (!lk.connected){
       dot.className = 'ldot bad';
       $('lkTitle').textContent = '账号未连接';
-      $('lkSub').textContent = '在本机项目目录执行 node wb-bind.cjs 完成授权';
+      $('lkSub').textContent = '点右侧「连接账号」扫码授权，或本机执行 node wb-bind.cjs';
+      $('lkBtn').textContent = '连接账号';
     } else {
       var left = lk.expiresAt ? Math.max(0, Math.floor((lk.expiresAt - Date.now()) / 864e5)) : null;
       var when = lk.syncedAt
         ? new Date(lk.syncedAt).toLocaleString('zh-CN', {hour12:false, month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'})
         : '—';
-      dot.className = 'ldot ' + (left != null && left <= 3 ? 'warn' : 'ok');
-      $('lkTitle').textContent = '账号已连接';
-      $('lkSub').textContent = (lk.source === 'kv' ? '本地自动同步' : 'Secret 兜底')
+      var how = lk.source === 'env' ? 'Secret 兜底'
+              : lk.authSource === 'refresh' ? '自动续期'
+              : lk.authSource === 'qr' ? '扫码授权'
+              : '本地自动同步';
+      dot.className = 'ldot ' + (lk.needAuth || (left != null && left <= 3) ? 'warn' : 'ok');
+      $('lkTitle').textContent = lk.needAuth ? '需要重新授权' : '账号已连接';
+      $('lkSub').textContent = how
+        + (lk.account ? ' · ' + lk.account : '')
         + ' · 同步于 ' + when + (left != null ? ' · 凭据剩 ' + left + ' 天' : '');
+      $('lkBtn').textContent = '重新授权';
+      $('lkBtn').disabled = false;
     }
 
     if (s.connected === false) { $('bal').textContent = '—'; }
@@ -663,16 +782,64 @@ function load(){
   });
 }
 
-$('lkBtn').onclick = function(){
-  var cmd = 'node wb-bind.cjs';
-  if (navigator.clipboard && navigator.clipboard.writeText){
-    navigator.clipboard.writeText(cmd).then(function(){
-      toast('已复制：' + cmd + '，在本机项目目录执行即可自动同步');
-    }, function(){ toast('在本机项目目录执行：' + cmd, true); });
-  } else {
-    toast('在本机项目目录执行：' + cmd, true);
+var authState = null, authTimer = null, authDeadline = 0;
+
+function startAuth(){
+  var btn = $('lkBtn');
+  btn.disabled = true; btn.textContent = '等待确认';
+  $('lkDot').className = 'ldot warn';
+  $('lkTitle').textContent = '等待授权';
+  $('lkSub').textContent = '正在打开 WorkBuddy 登录页…';
+  post('/api/auth/start').then(function(d){
+    if (!d.authUrl) throw new Error(d.error || '申请登录态失败');
+    authState = d.state;
+    authDeadline = Date.now() + 5 * 60000;
+    var w = window.open(d.authUrl, '_blank', 'noopener,noreferrer');
+    $('lkSub').textContent = w
+      ? '已打开登录页，扫码或登录后自动完成'
+      : '请在浏览器允许弹窗，或手动打开：' + d.authUrl;
+    pollAuth();
+  }).catch(function(e){
+    toast(e.message || '授权初始化失败', true);
+    $('lkDot').className = 'ldot bad';
+    $('lkTitle').textContent = '授权失败';
+    $('lkSub').textContent = '可改用本机脚本：node wb-bind.cjs';
+    btn.disabled = false; btn.textContent = '连接账号';
+  });
+}
+
+function pollAuth(){
+  clearTimeout(authTimer);
+  if (!authState) return;
+  if (Date.now() > authDeadline){
+    authState = null;
+    $('lkBtn').disabled = false; $('lkBtn').textContent = '连接账号';
+    $('lkTitle').textContent = '授权未完成';
+    $('lkSub').textContent = '登录超时，可重新点「连接账号」';
+    return;
   }
-};
+  post('/api/auth/poll?state=' + encodeURIComponent(authState)).then(function(d){
+    if (d.status === 'ok'){
+      authState = null;
+      toast('授权成功，账号已连接');
+      $('lkBtn').disabled = false; $('lkBtn').textContent = '重新授权';
+      load();
+      return;
+    }
+    if (d.status === 'fail'){
+      authState = null;
+      $('lkBtn').disabled = false; $('lkBtn').textContent = '连接账号';
+      $('lkTitle').textContent = '授权失败';
+      $('lkSub').textContent = (d.error || '登录失败') + '，可重试或改用本机脚本';
+      return;
+    }
+    authTimer = setTimeout(pollAuth, 2500);
+  }).catch(function(){
+    authTimer = setTimeout(pollAuth, 4000);
+  });
+}
+
+$('lkBtn').onclick = startAuth;
 
 $('go').onclick = function(){
   var b = $('go');
@@ -702,9 +869,14 @@ load(); setInterval(load, 60000);
 export default {
   // 定时触发（Cron Triggers）
   async scheduled(event, env, ctx) {
-    const cred = await getCred(env);
+    let cred = await getCred(env);
     if (!cred) {
-      await appendLog(env, 'ERROR: 尚未同步账号凭据，跳过本次签到（本机执行 node wb-bind.cjs）');
+      await appendLog(env, 'ERROR: 尚未同步账号凭据，跳过本次签到（面板点「连接账号」扫码授权）');
+      return;
+    }
+    cred = await refreshCred(env, cred);
+    if (cred.needAuth) {
+      await appendLog(env, 'AUTH(过期): refreshToken 已失效，面板点「重新授权」续期');
       return;
     }
     // 短随机延迟，模拟原 random.sh 的分散效果（Workers 里不宜长 sleep）
@@ -723,7 +895,45 @@ export default {
   // HTTP 面板
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    const cred = await getCred(env);
+    let cred = await getCred(env);
+    if (cred) cred = await refreshCred(env, cred);
+
+    // ---- 授权第一步：申请登录态，返回官方登录页地址 ----
+    if (url.pathname === '/api/auth/start') {
+      try {
+        const r = await pluginFetch(env, '/v2/plugin/auth/state?platform=workbuddy', { noAuth: true });
+        const d = r.json?.data;
+        if (r.json?.code !== 0 || !d?.state) {
+          return json({ error: `申请登录态失败 code=${r.json?.code} ${r.json?.msg || ''}` }, 502);
+        }
+        return json({ ok: true, state: d.state, authUrl: d.authUrl });
+      } catch (e) {
+        return json({ error: '无法连接授权服务: ' + e.message }, 502);
+      }
+    }
+
+    // ---- 授权第二步：轮询扫码/登录结果，成功后写入 KV ----
+    if (url.pathname === '/api/auth/poll') {
+      const state = url.searchParams.get('state') || '';
+      if (!state) return json({ error: '缺少 state' }, 400);
+      try {
+        const r = await pluginFetch(
+          env,
+          `/v2/plugin/auth/token?state=${encodeURIComponent(state)}`,
+          { method: 'GET', noAuth: true }
+        );
+        const j = r.json || {};
+        if (j.code === 11217) return json({ status: 'pending' });
+        if (j.code === 0 && j.data?.accessToken) {
+          const rec = await saveTokens(env, j.data, { source: 'qr' });
+          await appendLog(env, `AUTH: 账号授权完成 uid=${rec.uid} 到期 ${new Date(rec.expiresAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}`);
+          return json({ status: 'ok', uid: rec.uid, account: rec.account, expiresAt: rec.expiresAt });
+        }
+        return json({ status: 'fail', error: `code=${j.code} ${j.msg || ''}` }, 400);
+      } catch (e) {
+        return json({ status: 'fail', error: e.message }, 502);
+      }
+    }
 
     // ---- 本地脚本推送凭据（不暴露给浏览器，需 X-Sync-Key）----
     if (url.pathname === '/api/sync') {
@@ -773,9 +983,12 @@ export default {
         link: {
           connected: true,
           source: cred._source,
+          authSource: cred.source || '',
+          account: cred.account || '',
           domain: cred.domain || 'www.workbuddy.cn',
           expiresAt: cred.expiresAt || tokenExp(cred.accessToken),
           syncedAt: cred.syncedAt || 0,
+          needAuth: !!cred.needAuth,
         },
       };
       return json(s);

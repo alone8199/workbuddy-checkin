@@ -28,7 +28,7 @@
 | 顶部 | 积分余额大数字 + 各额度分组（平台奖励 / 套餐基础 / 套餐赠送 / 购买积分） |
 | 右上 | 今日状态（已签到 / 待签到 / 活动未开启 / 凭据过期）+ **立即签到** 按钮 + 上次与下次执行时间 |
 | 指标条 | 连续签到、活动累计、今日获得、凭据剩余（带进度条） |
-| 账号连接 | 绿点表示凭据已由本机自动同步，显示同步时间与剩余天数；右侧「同步凭据」按钮复制授权命令 |
+| 账号连接 | 绿点＝已授权（扫码或本机同步），显示授权方式、同步时间、凭据剩余天数；右侧「连接账号 / 重新授权」走官方登录页，绑定后由 Worker 自动续期 |
 | 签到日历 | 月历热力图，已签到高亮，未来日期虚线；`‹ 2026年11月 ›` 可往前翻 24 个月；右侧显示本月签到 / 覆盖率 / 最长连续 |
 | 底部标签页 | 签到记录、统计、运行日志 |
 
@@ -115,20 +115,21 @@ npm run deploy
 
 终端会打印面板地址。本项目已绑定自有二级域名，线上入口是 **https://wb.neob.dpdns.org/**（`wrangler.toml` 里的 `routes` + `custom_domain = true`，DNS 记录由 Workers 自动创建）。
 
-### 5. 授权并同步凭据（一条命令，之后无需再管）
+### 5. 授权账号（面板点一下即可）
+
+打开面板，点「账号连接」那一行的 **连接账号**：会弹出 WorkBuddy 官方登录页（`www.workbuddy.cn/login?platform=workbuddy&state=…`），扫码或登录后，面板自动轮询并完成绑定，绿点亮起表示已连接。
+
+绑定后 Worker 持有 `accessToken` + `refreshToken`，**每 28 天到期前会自动续期**（`POST /v2/plugin/auth/token/refresh`，续期会轮换 refreshToken，Worker 会立刻回写 KV），不需要你定期操作。
+
+不想用扫码、或者想沿用本机客户端已登录的会话，可以用本地脚本（离线解密客户端凭据后推送，不重启客户端）：
 
 ```bash
-node wb-bind.cjs --url https://wb.neob.dpdns.org --key <上一步的 SYNC_KEY>
+node wb-bind.cjs --check                                  # 只看本机凭据状态
+node wb-bind.cjs --url https://wb.neob.dpdns.org --key <SYNC_KEY>   # 推送
+node wb-bind.cjs --install                                # 注册 Windows 计划任务，每 3 天自动同步
 ```
 
-它会离线读取本机 WorkBuddy 客户端里的凭据（不需要重启客户端、不需要复制 token），解密后推送到 Worker 的 KV。看到「已同步到 …」即完成，刷新面板顶部会出现绿点「账号已连接 · 本地自动同步」。
-
-凭据有效期约 28 天，到期前重跑一次即可；也可以让它按计划自动跑：
-
-```bash
-node wb-bind.cjs --install     # 注册 Windows 计划任务，每 3 天自动同步一次
-node wb-bind.cjs --check       # 只看本机凭据状态，不推送
-```
+两种方式写的是同一份 KV 凭据，扫码授权那条链路是独立会话，不会顶掉桌面端登录。
 
 ## 日常使用
 
