@@ -188,6 +188,7 @@ async function push(rec, target) {
       expiresAt: rec.expiresAt,
       refreshExpiresAt: rec.refreshExpiresAt,
       client: 'wb-bind/' + os.hostname(),
+      label: os.hostname(),
     }),
   });
   let body = {};

@@ -104,13 +104,16 @@ function jwtClaims(token) {
 }
 
 // 落盘：新的 accessToken + refreshToken（refresh 会轮换，必须立刻保存）
+// 同一个 uid 视为同一账户，重复授权即更新令牌而不是新增一条。
 async function saveTokens(env, t, extra = {}) {
   const claims = jwtClaims(t.accessToken);
   const expiresAt =
     Number(t.expiresAt) ||
     (claims.exp ? claims.exp * 1000 : Date.now() + (Number(t.expiresIn) || 0) * 1000);
-  const rec = {
-    uid: String(t.uid || claims.sub || extra.uid || '').trim(),
+  const uid = String(t.uid || claims.sub || extra.uid || '').trim();
+  if (!uid) throw new Error('令牌里没有 uid，无法用于签到接口');
+  const acct = {
+    uid,
     accessToken: t.accessToken,
     refreshToken: t.refreshToken || '',
     domain: pluginHost(env).replace(/^https?:\/\//, ''),
@@ -119,24 +122,174 @@ async function saveTokens(env, t, extra = {}) {
     syncedAt: Date.now(),
     source: extra.source || 'qr',
     account: extra.account || claims.preferred_username || '',
+    needAuth: false,
   };
-  if (!rec.uid) throw new Error('令牌里没有 uid，无法用于签到接口');
-  await env.LOGS.put(CRED_KEY, JSON.stringify(rec));
-  return rec;
+  return upsertAccount(env, acct);
+}
+
+// ---------- 账户池 ----------
+const IDX_KEY = 'accounts';
+const ACCT_PREFIX = 'acct:';
+const ACTIVE_KEY = 'active-account';
+
+const newId = () => crypto.randomUUID().replace(/-/g, '').slice(0, 10);
+const maskUid = (uid) => {
+  const s = String(uid || '');
+  return s.length <= 8 ? s : s.slice(0, 4) + '…' + s.slice(-4);
+};
+
+// 取昵称当账户备注名，失败就算了，不影响授权
+async function fetchNickname(env, acct) {
+  try {
+    const host = pluginHost(env);
+    const r = await fetch(host + '/v2/accounts', {
+      headers: {
+        'Accept': 'application/json',
+        'Authorization': 'Bearer ' + acct.accessToken,
+        'X-User-Id': acct.uid,
+        'X-Domain': host.replace(/^https?:\/\//, ''),
+        'User-Agent': PLUGIN_UA,
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    const j = await r.json();
+    const list = j?.data?.accounts ?? j?.data;
+    const first = Array.isArray(list) ? (list.find((x) => x.uid === acct.uid) || list[0]) : null;
+    const nick = String(first?.nickname || first?.nickName || first?.name || '').trim();
+    return nick.slice(0, 24);
+  } catch {
+    return '';
+  }
+}
+
+async function listIndex(env) {
+  try {
+    const o = JSON.parse((await env.LOGS.get(IDX_KEY)) || '[]');
+    return Array.isArray(o) ? o : [];
+  } catch {
+    return [];
+  }
+}
+const saveIndex = (env, list) => env.LOGS.put(IDX_KEY, JSON.stringify(list));
+
+async function getAccount(env, id) {
+  if (!id) return null;
+  const raw = await env.LOGS.get(ACCT_PREFIX + id);
+  if (!raw) return null;
+  try {
+    const o = JSON.parse(raw);
+    return o && o.accessToken ? { ...o, id } : null;
+  } catch {
+    return null;
+  }
+}
+
+async function putAccount(env, acct) {
+  await env.LOGS.put(ACCT_PREFIX + acct.id, JSON.stringify(acct));
+}
+
+// uid 已存在 → 更新；否则新建并写索引
+async function upsertAccount(env, data) {
+  const list = await listIndex(env);
+  let id = data.id;
+  if (!id) {
+    const hit = list.find((a) => a.uid === data.uid);
+    id = hit ? hit.id : newId();
+  }
+  const acct = { ...data, id, updatedAt: Date.now() };
+  delete acct._source;
+  if (!acct.account && acct.accessToken) {
+    const nick = await fetchNickname(env, acct);
+    if (nick) acct.account = nick;
+  }
+  await putAccount(env, acct);
+
+  const idx = list.findIndex((a) => a.id === id);
+  const meta = {
+    id,
+    uid: acct.uid,
+    name: acct.account || maskUid(acct.uid),
+    createdAt: idx >= 0 ? list[idx].createdAt : Date.now(),
+  };
+  if (idx >= 0) list[idx] = meta;
+  else list.push(meta);
+  await saveIndex(env, list);
+
+  const active = await env.LOGS.get(ACTIVE_KEY);
+  if (!active || active === id || idx < 0) await env.LOGS.put(ACTIVE_KEY, id);
+  return acct;
+}
+
+async function deleteAccount(env, id) {
+  await env.LOGS.delete(ACCT_PREFIX + id);
+  const list = (await listIndex(env)).filter((a) => a.id !== id);
+  await saveIndex(env, list);
+  if ((await env.LOGS.get(ACTIVE_KEY)) === id) {
+    await env.LOGS.put(ACTIVE_KEY, list[0] ? list[0].id : '');
+  }
+  return list;
+}
+
+async function allAccounts(env) {
+  await ensureMigrated(env);
+  const list = await listIndex(env);
+  const out = [];
+  for (const meta of list) {
+    const a = await getAccount(env, meta.id);
+    if (a) out.push({ ...a, name: meta.name, createdAt: meta.createdAt });
+  }
+  return out;
+}
+
+async function activeAccount(env) {
+  const list = await allAccounts(env);
+  if (!list.length) return null;
+  const want = await env.LOGS.get(ACTIVE_KEY);
+  return list.find((a) => a.id === want) || list[0];
+}
+
+// 单账户平滑迁移到账户池（老的 credentials / CREDENTIALS 不用重配）
+async function ensureMigrated(env) {
+  if ((await listIndex(env)).length) return;
+  let cred = null;
+  try {
+    const raw = await env.LOGS.get(CRED_KEY);
+    if (raw) cred = JSON.parse(raw);
+  } catch {}
+  if (!cred || !cred.accessToken) {
+    try {
+      const o = JSON.parse(env.CREDENTIALS);
+      if (o && o.accessToken) cred = o;
+    } catch {}
+  }
+  if (!cred || !cred.accessToken) return;
+  await upsertAccount(env, {
+    uid: cred.uid,
+    accessToken: cred.accessToken,
+    refreshToken: cred.refreshToken || '',
+    domain: cred.domain || 'www.workbuddy.cn',
+    expiresAt: cred.expiresAt || tokenExp(cred.accessToken),
+    refreshExpiresAt: cred.refreshExpiresAt || 0,
+    syncedAt: cred.syncedAt || Date.now(),
+    source: cred.source || 'legacy',
+    account: cred.account || '',
+    needAuth: false,
+  });
+  await env.LOGS.delete(CRED_KEY);
 }
 
 // 距到期 3 天内自动用 refreshToken 换新令牌
-async function refreshCred(env, cred) {
-  if (!cred || !cred.refreshToken) return cred;
-  const left = (Number(cred.expiresAt) || 0) - Date.now();
-  if (left > 3 * 864e5) return cred;
+async function refreshAccount(env, acct) {
+  if (!acct || !acct.refreshToken) return acct;
+  const left = (Number(acct.expiresAt) || 0) - Date.now();
+  if (left > 3 * 864e5 && !acct.needAuth) return acct;
   const host = pluginHost(env);
   try {
     const r = await fetch(host + '/v2/plugin/auth/token/refresh', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'X-Refresh-Token': cred.refreshToken,
+        'X-Refresh-Token': acct.refreshToken,
         'X-Auth-Refresh-Source': 'plugin',
         'X-Domain': host.replace(/^https?:\/\//, ''),
         'User-Agent': PLUGIN_UA,
@@ -146,37 +299,193 @@ async function refreshCred(env, cred) {
     });
     const j = await r.json();
     if (j.code !== 0 || !j.data?.accessToken) {
-      await appendLog(env, `REFRESH_FAIL: code=${j.code} ${j.msg || ''}（需重新授权）`);
-      return { ...cred, needAuth: true };
+      const dead = { ...acct, needAuth: true };
+      await putAccount(env, dead);
+      await appendLog(env, `${tag(acct)}REFRESH_FAIL: code=${j.code} ${j.msg || ''}（需重新授权）`);
+      return dead;
     }
     const saved = await saveTokens(
       env,
-      { ...j.data, uid: cred.uid, refreshToken: j.data.refreshToken || cred.refreshToken },
-      { source: 'refresh', account: cred.account }
+      { ...j.data, uid: acct.uid, refreshToken: j.data.refreshToken || acct.refreshToken },
+      { source: 'refresh', account: acct.account, uid: acct.uid }
     );
-    await appendLog(env, 'REFRESH_OK: 令牌已自动续期');
-    return { ...saved, _source: 'kv' };
+    await appendLog(env, `${tag(acct)}REFRESH_OK: 令牌已自动续期`);
+    return { ...saved, name: acct.name };
   } catch (e) {
-    await appendLog(env, `REFRESH_FAIL: ${e.message}`);
-    return cred;
+    await appendLog(env, `${tag(acct)}REFRESH_FAIL: ${e.message}`);
+    return acct;
   }
 }
 
-// ---------- 凭据：KV（本地自动同步）优先，secret 兜底 ----------
-async function getCred(env) {
-  try {
-    const raw = await env.LOGS.get(CRED_KEY);
-    if (raw) {
-      const o = JSON.parse(raw);
-      if (o && o.accessToken) return { ...o, _source: 'kv' };
-    }
-  } catch {}
-  try {
-    const o = JSON.parse(env.CREDENTIALS);
-    if (o && o.accessToken) return { ...o, _source: 'env' };
-  } catch {}
-  return null;
+// 日志里带上账户名，便于多账户区分
+const tag = (acct) => (acct && (acct.name || acct.account) ? `[${acct.name || acct.account}] ` : '');
+
+// ---------- 鉴权：口令（PBKDF2）+ 签名会话 + 限流 + CSRF ----------
+const SESS_COOKIE = 'wb_sess';
+const CSRF_COOKIE = 'wb_csrf';
+const SESS_TTL = 7 * 86400;
+
+function bufToB64url(buf) {
+  const b = new Uint8Array(buf);
+  let s = '';
+  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
+function b64urlToBuf(str) {
+  const s = String(str).replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(s + '==='.slice((s.length + 3) % 4));
+  const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+}
+
+// 定长比较，避免按字节提前返回导致的时序泄漏
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  let diff = a.length ^ b.length;
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  return diff === 0;
+}
+
+function getCookie(request, name) {
+  const raw = request.headers.get('Cookie') || '';
+  for (const part of raw.split(';')) {
+    const [k, ...v] = part.trim().split('=');
+    if (k === name) return v.join('=');
+  }
+  return '';
+}
+
+async function hmac(env, data) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(env.SESSION_SECRET || 'no-secret-configured'),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  return bufToB64url(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(data)));
+}
+
+async function issueSession(env) {
+  const sid = crypto.randomUUID();
+  const exp = Math.floor(Date.now() / 1000) + SESS_TTL;
+  const payload = bufToB64url(new TextEncoder().encode(JSON.stringify({ sid, exp })));
+  const token = payload + '.' + (await hmac(env, payload));
+  const csrf = await hmac(env, 'csrf:' + sid);
+  return { token, csrf };
+}
+
+async function readSession(request, env) {
+  const raw = getCookie(request, SESS_COOKIE);
+  if (!raw) return null;
+  const i = raw.lastIndexOf('.');
+  if (i < 1) return null;
+  const payload = raw.slice(0, i), sig = raw.slice(i + 1);
+  if (!timingSafeEqualStr(sig, await hmac(env, payload))) return null;
+  try {
+    const o = JSON.parse(new TextDecoder().decode(b64urlToBuf(payload)));
+    if (!o.exp || o.exp < Date.now() / 1000) return null;
+    return o;
+  } catch {
+    return null;
+  }
+}
+
+// ADMIN_AUTH 格式: pbkdf2$sha256$<iter>$<saltB64url>$<hashB64url>
+async function verifyPassword(env, password) {
+  const parts = String(env.ADMIN_AUTH || '').split('$');
+  if (parts.length !== 5 || parts[0] !== 'pbkdf2') return false;
+  const iter = Number(parts[2]) || 0;
+  if (!iter) return false;
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(String(password)),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: b64urlToBuf(parts[3]), iterations: iter, hash: 'SHA-256' },
+    key,
+    256
+  );
+  return timingSafeEqualStr(bufToB64url(new Uint8Array(bits)), parts[4]);
+}
+
+// 可选两步验证（设置 TOTP_SECRET 后生效，Base32）
+function base32Decode(input) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const clean = String(input).toUpperCase().replace(/[^A-Z2-7]/g, '');
+  let bits = 0, value = 0;
+  const out = [];
+  for (const ch of clean) {
+    const idx = alphabet.indexOf(ch);
+    if (idx < 0) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return new Uint8Array(out);
+}
+
+async function verifyTotp(env, code) {
+  const secret = String(env.TOTP_SECRET || '').trim();
+  if (!secret) return true; // 未启用
+  const c = String(code || '').replace(/\s/g, '');
+  if (!/^\d{6}$/.test(c)) return false;
+  const raw = base32Decode(secret);
+  const counter = Math.floor(Date.now() / 30000);
+  const key = await crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
+  for (const offset of [-1, 0, 1]) {
+    const buf = new ArrayBuffer(8);
+    new DataView(buf).setUint32(4, counter + offset);
+    const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, buf));
+    const o = mac[19] & 0x0f;
+    const v = (((mac[o] & 0x7f) << 24) | (mac[o + 1] << 16) | (mac[o + 2] << 8) | mac[o + 3]) % 1e6;
+    if (String(v).padStart(6, '0') === c) return true;
+  }
+  return false;
+}
+
+const rlKey = (request) => 'rl:' + (request.headers.get('CF-Connecting-IP') || 'unknown');
+async function loginBlocked(env, request) {
+  return (Number(await env.LOGS.get(rlKey(request))) || 0) >= 8;
+}
+async function bumpLoginFail(env, request) {
+  const k = rlKey(request);
+  const n = (Number(await env.LOGS.get(k)) || 0) + 1;
+  await env.LOGS.put(k, String(n), { expirationTtl: 900 });
+  return n;
+}
+const clearLoginFail = (env, request) => env.LOGS.delete(rlKey(request));
+
+// 写操作一律要求 CSRF 双提交 + 同源校验
+function csrfOk(request) {
+  const header = request.headers.get('X-CSRF') || '';
+  const cookie = getCookie(request, CSRF_COOKIE);
+  if (!header || !cookie || !timingSafeEqualStr(header, cookie)) return false;
+  const origin = request.headers.get('Origin');
+  if (origin) {
+    try {
+      if (origin !== new URL(request.url).origin) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+const sessCookie = (token) =>
+  `${SESS_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESS_TTL}`;
+const csrfSetCookie = (csrf) =>
+  `${CSRF_COOKIE}=${csrf}; Path=/; Secure; SameSite=Lax; Max-Age=${SESS_TTL}`;
+const clearCookies = () => `${SESS_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
+
 
 // 从日志解析结构化签到记录。日志行格式: [时间] KIND: message
 function parseRecords(raw) {
@@ -216,8 +525,9 @@ const json = (obj, status = 200) =>
   });
 
 // ---------- 面板 HTML ----------
-function panelHtml() {
+function panelHtml(csrf) {
   return `<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
 <title>签到 · WorkBuddy</title><style>
 *{box-sizing:border-box;margin:0;padding:0}
 :root{
@@ -295,22 +605,40 @@ body{
   transition:width .8s cubic-bezier(.16,1,.3,1)}
 .track.low i{background:var(--red)}
 
-/* ---- 账号连接条 ---- */
-.linkbar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
-  background:var(--card);border:1px solid var(--line);border-radius:12px;margin-top:12px;padding:13px 16px;
-  box-shadow:0 1px 2px rgba(16,24,40,.03)}
-.linkbar .lhp{display:flex;align-items:center;gap:10px;min-width:0}
-.ldot{width:8px;height:8px;border-radius:99px;background:var(--faint);flex:none}
-.ldot.ok{background:var(--green);box-shadow:0 0 0 3px rgba(18,183,106,.14)}
-.ldot.warn{background:var(--amber);box-shadow:0 0 0 3px rgba(247,144,9,.14)}
-.ldot.bad{background:var(--red);box-shadow:0 0 0 3px rgba(240,68,56,.14)}
-.linkbar .lt{font-size:12.5px;font-weight:600;color:var(--ink);letter-spacing:-.01em}
-.linkbar .lsub{font-size:11.5px;color:var(--dim);margin-top:2px;font-variant-numeric:tabular-nums}
+/* ---- 账户池 ---- */
 .lbtn{height:32px;padding:0 13px;border:1px solid var(--line);border-radius:8px;background:var(--card);
   color:var(--ink2);font-size:12px;font-weight:500;cursor:pointer;font-family:inherit;flex:none;
   transition:background .15s,border-color .15s,color .15s}
 .lbtn:hover{background:var(--accent-s);border-color:#c7d7fe;color:var(--accent)}
 .lbtn:active{background:#e6eeff}
+.lbtn.primary{background:var(--accent);border-color:var(--accent);color:#fff;
+  box-shadow:0 1px 2px rgba(37,99,235,.35)}
+.lbtn.primary:hover{background:var(--accent-d);border-color:var(--accent-d);color:#fff}
+.lbtn:disabled{opacity:.55;cursor:default;box-shadow:none}
+.acbtns{display:flex;gap:8px;flex:none;flex-wrap:wrap}
+.acclist{display:flex;flex-direction:column;gap:8px}
+.accrow{display:flex;align-items:center;gap:11px;border:1px solid var(--line);border-radius:10px;
+  padding:11px 13px;background:var(--soft);transition:border-color .15s,background .15s}
+.accrow.on{border-color:#c7d7fe;background:var(--accent-s)}
+.accrow .ad{width:8px;height:8px;border-radius:99px;background:var(--green);flex:none;
+  box-shadow:0 0 0 3px rgba(18,183,106,.13)}
+.accrow .ad.warn{background:var(--amber);box-shadow:0 0 0 3px rgba(247,144,9,.13)}
+.accrow .ad.bad{background:var(--red);box-shadow:0 0 0 3px rgba(240,68,56,.13)}
+.accrow .abody{min-width:0;flex:1}
+.accrow .an{font-size:12.5px;font-weight:600;color:var(--ink);letter-spacing:-.01em;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.accrow .au{font-size:11px;color:var(--dim);margin-top:2px;font-variant-numeric:tabular-nums;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.accrow .ax{display:flex;gap:6px;align-items:center;flex:none}
+.mini{height:26px;padding:0 9px;border:1px solid var(--line);border-radius:7px;background:var(--card);
+  color:var(--ink2);font-size:11.5px;cursor:pointer;font-family:inherit;transition:.15s}
+.mini:hover{background:var(--accent-s);color:var(--accent);border-color:#c7d7fe}
+.mini.del:hover{background:#fef3f2;color:var(--red);border-color:#fecdca}
+.tag{font-size:10.5px;line-height:1;padding:4px 7px;border-radius:99px;background:var(--line2);color:var(--ink2);flex:none}
+.tag.cur{background:#fff;color:var(--accent);border:1px solid #c7d7fe}
+.exit{margin-left:4px;font-size:11.5px;color:var(--dim);text-decoration:none;padding:3px 8px;
+  border:1px solid var(--line);border-radius:7px;background:var(--card)}
+.exit:hover{color:var(--red);border-color:#fecdca;background:#fef3f2}
 
 /* ---- calendar ---- */
 .sect{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
@@ -463,6 +791,7 @@ body{
     <div class="meta">
       <span class="dot"></span><b id="clock">--:--:--</b>
       <span style="color:#d0d5dd">·</span><span>自动值守</span>
+      <a class="exit" href="/logout">退出</a>
     </div>
   </header>
 
@@ -493,15 +822,18 @@ body{
       <div class="track" id="expTrack"><i id="expBar"></i></div></div>
   </section>
 
-  <section class="linkbar">
-    <div class="lhp">
-      <span class="ldot" id="lkDot"></span>
+  <section class="sect accs">
+    <div class="sh">
       <div>
-        <div class="lt" id="lkTitle">账号连接</div>
-        <div class="lsub" id="lkSub">读取中…</div>
+        <h2>账户池</h2>
+        <div class="cap">已连接 <b id="accCount">—</b> 个账户 · 每日 06:00 全量签到</div>
+      </div>
+      <div class="acbtns">
+        <button class="lbtn" id="accAll" type="button">全部签到</button>
+        <button class="lbtn primary" id="accAdd" type="button">添加账户</button>
       </div>
     </div>
-    <button class="lbtn" id="lkBtn" type="button">连接账号</button>
+    <div class="acclist" id="acclist"><div class="empty">读取中</div></div>
   </section>
 
   <section class="sect">
@@ -556,11 +888,18 @@ body{
 <div id="toast"><i></i><span id="toastText"></span></div>
 <script>
 var $ = function(id){ return document.getElementById(id); };
+var CSRF = ${JSON.stringify(String(csrf || ''))};
 function api(p){
-  return fetch(p, {method: p === '/api/checkin' ? 'POST' : 'GET'}).then(function(r){ return r.json(); });
+  return fetch(p, {method: 'GET', credentials: 'same-origin'}).then(function(r){
+    if (r.status === 401) { location.href = '/login'; throw new Error('未登录'); }
+    return r.json();
+  });
 }
 function post(p){
-  return fetch(p, {method: 'POST'}).then(function(r){ return r.json(); });
+  return fetch(p, {method: 'POST', credentials: 'same-origin', headers: {'X-CSRF': CSRF}}).then(function(r){
+    if (r.status === 401) { location.href = '/login'; throw new Error('未登录'); }
+    return r.json();
+  });
 }
 function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
 function fmt(n){ var v = Math.floor(Number(n) || 0); return v.toLocaleString('en-US'); }
@@ -692,29 +1031,7 @@ $('nextM').onclick = function(){
 
 function load(){
   return api('/api/status').then(function(s){
-    var lk = s.link || {}, dot = $('lkDot');
-    if (!lk.connected){
-      dot.className = 'ldot bad';
-      $('lkTitle').textContent = '账号未连接';
-      $('lkSub').textContent = '点右侧「连接账号」扫码授权，或本机执行 node wb-bind.cjs';
-      $('lkBtn').textContent = '连接账号';
-    } else {
-      var left = lk.expiresAt ? Math.max(0, Math.floor((lk.expiresAt - Date.now()) / 864e5)) : null;
-      var how = lk.source === 'env' ? 'Secret 兜底'
-              : lk.authSource === 'refresh' ? '自动续期'
-              : lk.authSource === 'qr' ? '扫码授权'
-              : '本地自动同步';
-      var rtLeft = lk.refreshExpiresAt
-        ? Math.max(0, Math.floor((lk.refreshExpiresAt - Date.now()) / 864e5)) : null;
-      dot.className = 'ldot ' + (lk.needAuth || (rtLeft != null && rtLeft <= 3) ? 'warn' : 'ok');
-      $('lkTitle').textContent = lk.needAuth ? '需要重新授权' : '账号已连接';
-      $('lkSub').textContent = how
-        + (lk.account ? ' · ' + lk.account : '')
-        + (left != null ? ' · 令牌 ' + left + ' 天' : '')
-        + (rtLeft != null ? ' / 续期权 ' + rtLeft + ' 天，到期自动续' : ' · 到期自动续期');
-      $('lkBtn').textContent = '重新授权';
-      $('lkBtn').disabled = false;
-    }
+    renderAccounts(s);
 
     if (s.connected === false) { $('bal').textContent = '—'; }
     else { countUp($('bal'), Number(s.balance) || 0); }
@@ -784,27 +1101,76 @@ function load(){
 
 var authState = null, authTimer = null, authDeadline = 0;
 
+var ACCLIST = [];
+
+function fmtStamp(ms){
+  if (!ms) return '—';
+  return new Date(ms).toLocaleString('zh-CN', {hour12:false, month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'});
+}
+
+function renderAccounts(s){
+  var list = (s && s.accounts) || [];
+  ACCLIST = list;
+  $('accCount').textContent = list.length;
+  if (!list.length){
+    $('acclist').innerHTML = '<div class="empty">还没有账户。点右上「添加账户」，扫码授权后自动绑定。</div>';
+    return;
+  }
+  var cur = (s.link && s.link.id) || '';
+  $('acclist').innerHTML = list.map(function(a){
+    var left = a.refreshExpiresAt
+      ? Math.max(0, Math.floor((a.refreshExpiresAt - Date.now()) / 864e5))
+      : (a.expiresAt ? Math.max(0, Math.floor((a.expiresAt - Date.now()) / 864e5)) : null);
+    var dot = a.needAuth ? 'bad' : (left != null && left <= 3 ? 'warn' : 'ok');
+    var bits = [a.uid || ''];
+    if (left != null) bits.push('续期权 ' + left + ' 天');
+    if (a.needAuth) bits.push('需重新授权');
+    bits.push('同步于 ' + fmtStamp(a.syncedAt));
+    var isCur = a.id === cur;
+    return '<div class="accrow ' + (isCur ? 'on' : '') + '">'
+      + '<span class="ad ' + dot + '"></span>'
+      + '<div class="abody"><div class="an">' + esc(a.name || a.account || '账户') + '</div>'
+      + '<div class="au">' + esc(bits.join(' · ')) + '</div></div>'
+      + '<div class="ax">' + (isCur ? '<span class="tag cur">当前</span>'
+          : '<button class="mini" data-sw="' + a.id + '" type="button">切换</button>')
+      + '<button class="mini del" data-del="' + a.id + '" type="button">移除</button></div></div>';
+  }).join('');
+
+  Array.prototype.forEach.call(document.querySelectorAll('[data-sw]'), function(b){
+    b.onclick = function(){
+      b.disabled = true;
+      post('/api/accounts/switch?id=' + encodeURIComponent(b.dataset.sw))
+        .then(function(){ toast('已切换账户'); load(); })
+        .catch(function(){ b.disabled = false; toast('切换失败', true); });
+    };
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-del]'), function(b){
+    b.onclick = function(){
+      if (!confirm('确定移除该账户？令牌会从服务器删除。')) return;
+      b.disabled = true;
+      post('/api/accounts/delete?id=' + encodeURIComponent(b.dataset.del))
+        .then(function(){ toast('已移除'); load(); })
+        .catch(function(){ b.disabled = false; toast('移除失败', true); });
+    };
+  });
+}
+
 function startAuth(){
-  var btn = $('lkBtn');
+  var btn = $('accAdd');
   btn.disabled = true; btn.textContent = '等待确认';
-  $('lkDot').className = 'ldot warn';
-  $('lkTitle').textContent = '等待授权';
-  $('lkSub').textContent = '正在打开 WorkBuddy 登录页…';
   post('/api/auth/start').then(function(d){
     if (!d.authUrl) throw new Error(d.error || '申请登录态失败');
     authState = d.state;
     authDeadline = Date.now() + 5 * 60000;
     var w = window.open(d.authUrl, '_blank', 'noopener,noreferrer');
-    $('lkSub').textContent = w
-      ? '已打开登录页，扫码或登录后自动完成'
-      : '请在浏览器允许弹窗，或手动打开：' + d.authUrl;
+    toast(w ? '已打开登录页，扫码或登录后自动绑定' : '请允许弹窗，或手动打开登录页');
+    if (!w) $('acclist').insertAdjacentHTML('afterbegin',
+      '<div class="accrow"><div class="abody"><div class="an">等待授权</div>'
+      + '<div class="au"><a href="' + esc(d.authUrl) + '" target="_blank" rel="noopener noreferrer">点此打开 WorkBuddy 登录页</a></div></div></div>');
     pollAuth();
   }).catch(function(e){
     toast(e.message || '授权初始化失败', true);
-    $('lkDot').className = 'ldot bad';
-    $('lkTitle').textContent = '授权失败';
-    $('lkSub').textContent = '可改用本机脚本：node wb-bind.cjs';
-    btn.disabled = false; btn.textContent = '连接账号';
+    btn.disabled = false; btn.textContent = '添加账户';
   });
 }
 
@@ -813,24 +1179,22 @@ function pollAuth(){
   if (!authState) return;
   if (Date.now() > authDeadline){
     authState = null;
-    $('lkBtn').disabled = false; $('lkBtn').textContent = '连接账号';
-    $('lkTitle').textContent = '授权未完成';
-    $('lkSub').textContent = '登录超时，可重新点「连接账号」';
+    $('accAdd').disabled = false; $('accAdd').textContent = '添加账户';
+    toast('授权超时，可重试', true);
     return;
   }
   post('/api/auth/poll?state=' + encodeURIComponent(authState)).then(function(d){
     if (d.status === 'ok'){
       authState = null;
-      toast('授权成功，账号已连接');
-      $('lkBtn').disabled = false; $('lkBtn').textContent = '重新授权';
+      toast('授权成功：' + (d.account || d.uid || '账户已绑定'));
+      $('accAdd').disabled = false; $('accAdd').textContent = '添加账户';
       load();
       return;
     }
     if (d.status === 'fail'){
       authState = null;
-      $('lkBtn').disabled = false; $('lkBtn').textContent = '连接账号';
-      $('lkTitle').textContent = '授权失败';
-      $('lkSub').textContent = (d.error || '登录失败') + '，可重试或改用本机脚本';
+      $('accAdd').disabled = false; $('accAdd').textContent = '添加账户';
+      toast(d.error || '授权失败', true);
       return;
     }
     authTimer = setTimeout(pollAuth, 2500);
@@ -839,12 +1203,23 @@ function pollAuth(){
   });
 }
 
-$('lkBtn').onclick = startAuth;
+$('accAdd').onclick = startAuth;
+$('accAll').onclick = function(){
+  var b = $('accAll');
+  b.disabled = true; b.textContent = '签到中';
+  post('/api/checkin?scope=all').then(function(r){
+    var list = (r && r.results) || [];
+    var ok = list.filter(function(x){ return x.kind === 'success' || x.kind === 'already'; }).length;
+    toast('已处理 ' + list.length + ' 个账户，成功 ' + ok + ' 个', ok !== list.length);
+    b.disabled = false; b.textContent = '全部签到';
+    load();
+  }).catch(function(){ toast('签到请求失败', true); b.disabled = false; b.textContent = '全部签到'; });
+};
 
 $('go').onclick = function(){
   var b = $('go');
   b.disabled = true; b.textContent = '签到中';
-  api('/api/checkin').then(function(r){
+  post('/api/checkin').then(function(r){
     var ok = r && (r.kind === 'success' || r.kind === 'already');
     toast(r && r.message ? r.message : '已提交', !ok);
     if (ok){
@@ -865,40 +1240,222 @@ load(); setInterval(load, 60000);
 </script></body></html>`;
 }
 
+// ---------- 登录页 ----------
+function loginHtml(msg, hasTotp) {
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<title>WorkBuddy 每日签到 · 登录</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--ink:#101828;--ink2:#475467;--dim:#667085;--line:#e4e7ec;--bg:#f6f7f9;--accent:#2563eb;--red:#f04438}
+body{min-height:100dvh;display:grid;place-items:center;padding:24px;background:var(--bg);
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  color:var(--ink);-webkit-font-smoothing:antialiased}
+.card{width:100%;max-width:352px;background:#fff;border:1px solid var(--line);border-radius:16px;
+  padding:30px 26px;box-shadow:0 18px 40px -22px rgba(16,24,40,.22)}
+.brand{display:flex;align-items:center;gap:10px;margin-bottom:22px}
+.logo{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;color:#fff;
+  background:linear-gradient(135deg,#2563eb,#4f7dfb);box-shadow:0 4px 12px -4px rgba(37,99,235,.45)}
+.brand b{font-size:14px;letter-spacing:-.01em;display:block}
+.brand span{font-size:11.5px;color:var(--dim)}
+h1{font-size:17px;letter-spacing:-.02em;margin-bottom:6px}
+.sub{font-size:12.5px;color:var(--dim);margin-bottom:20px}
+label{display:block;font-size:12px;color:var(--ink2);font-weight:500;margin-bottom:7px}
+input{width:100%;height:42px;padding:0 12px;border:1px solid var(--line);border-radius:10px;
+  font:14px/1 inherit;color:var(--ink);background:#fff;transition:border-color .15s,box-shadow .15s}
+input:focus{outline:0;border-color:#93b4fd;box-shadow:0 0 0 3px rgba(37,99,235,.12)}
+.field{margin-bottom:14px}
+button{width:100%;height:42px;margin-top:6px;border:0;border-radius:10px;color:#fff;cursor:pointer;
+  font:600 13.5px/1 inherit;background:var(--accent);transition:background .15s,transform .1s}
+button:hover{background:#1d4fd8}
+button:active{transform:translateY(1px)}
+.err{margin-bottom:14px;padding:9px 11px;border-radius:9px;background:#fef3f2;
+  border:1px solid #fecdca;color:#b42318;font-size:12px}
+.note{margin-top:18px;font-size:11px;color:#98a2b3;text-align:center;line-height:1.6}
+</style></head><body>
+<form class="card" method="post" action="/login" autocomplete="off">
+  <div class="brand">
+    <div class="logo"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.3 4.9 5.2.68-3.86 3.62 1.02 5.2L12 14.9l-4.66 2.5 1.02-5.2L4.5 8.58l5.2-.68L12 3z"/></svg></div>
+    <div><b>WorkBuddy</b><span>每日签到 · 控制台</span></div>
+  </div>
+  <h1>需要登录</h1>
+  <div class="sub">该面板包含账号凭据，仅限本人访问。</div>
+  ${msg ? '<div class="err">' + msg + '</div>' : ''}
+  <div class="field">
+    <label for="p">访问口令</label>
+    <input id="p" name="password" type="password" required autofocus autocomplete="current-password" placeholder="输入你的口令">
+  </div>
+  ${hasTotp ? '<div class="field"><label for="c">两步验证码</label><input id="c" name="code" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="6 位动态码"></div>' : ''}
+  <button type="submit">登录</button>
+  <div class="note">口令错误 8 次将锁定 15 分钟<br>会话 7 天有效，仅本设备</div>
+</form>
+</body></html>`;
+}
+
 // ---------- Worker 入口 ----------
 export default {
-  // 定时触发（Cron Triggers）
+  // 定时触发：逐个账户续期 + 签到
   async scheduled(event, env, ctx) {
-    let cred = await getCred(env);
-    if (!cred) {
-      await appendLog(env, 'ERROR: 尚未同步账号凭据，跳过本次签到（面板点「连接账号」扫码授权）');
+    const list = await allAccounts(env);
+    if (!list.length) {
+      await appendLog(env, 'ERROR: 账户池为空，跳过本次签到（面板扫码添加账户）');
       return;
     }
-    cred = await refreshCred(env, cred);
-    if (cred.needAuth) {
-      await appendLog(env, 'AUTH(过期): refreshToken 已失效，面板点「重新授权」续期');
-      return;
-    }
-    // 短随机延迟，模拟原 random.sh 的分散效果（Workers 里不宜长 sleep）
     const delay = Math.floor(Math.random() * 5000);
     await new Promise((r) => setTimeout(r, delay));
 
-    try {
-      const res = await runCheckin(cred);
-      await appendLog(env, `${res.kind.toUpperCase()}: ${res.message}`);
-    } catch (e) {
-      const kind = e.code === 'AUTH' ? 'AUTH(过期)' : 'ERROR';
-      await appendLog(env, `${kind}: ${e.message}`);
+    for (const original of list) {
+      let acct = original;
+      try {
+        acct = await refreshAccount(env, acct);
+        if (acct.needAuth) {
+          await appendLog(env, `${tag(acct)}AUTH(过期): refreshToken 已失效，需重新授权`);
+          continue;
+        }
+        const res = await runCheckin(acct);
+        await appendLog(env, `${tag(acct)}${res.kind.toUpperCase()}: ${res.message}`);
+      } catch (e) {
+        const kind = e.code === 'AUTH' ? 'AUTH(过期)' : 'ERROR';
+        await appendLog(env, `${tag(acct)}${kind}: ${e.message}`);
+      }
     }
   },
 
-  // HTTP 面板
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    let cred = await getCred(env);
-    if (cred) cred = await refreshCred(env, cred);
+    const method = request.method;
+    const html = (body, status = 200, extra = {}) =>
+      new Response(body, {
+        status,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...extra },
+      });
 
-    // ---- 授权第一步：申请登录态，返回官方登录页地址 ----
+    // ---- 登录页 ----
+    if (url.pathname === '/login') {
+      const hasTotp = !!env.TOTP_SECRET;
+      if (method !== 'POST') return html(loginHtml('', hasTotp));
+
+      if (await loginBlocked(env, request)) {
+        return html(loginHtml('尝试次数过多，请 15 分钟后再试', hasTotp), 429);
+      }
+      let form;
+      try {
+        form = await request.formData();
+      } catch {
+        return html(loginHtml('请求格式不正确', hasTotp), 400);
+      }
+      const pw = String(form.get('password') || '');
+      const code = String(form.get('code') || '');
+      const passOk = await verifyPassword(env, pw);
+      const totpOk = await verifyTotp(env, code);
+      if (!passOk || !totpOk) {
+        const n = await bumpLoginFail(env, request);
+        return html(loginHtml(`口令或验证码不正确（连续失败 ${n} 次）`, hasTotp), 401);
+      }
+      await clearLoginFail(env, request);
+      const s = await issueSession(env);
+      const headers = new Headers({ Location: '/', 'Cache-Control': 'no-store' });
+      headers.append('Set-Cookie', sessCookie(s.token));
+      headers.append('Set-Cookie', csrfSetCookie(s.csrf));
+      return new Response(null, { status: 303, headers });
+    }
+
+    // ---- 登出 ----
+    if (url.pathname === '/logout') {
+      const headers = new Headers({ Location: '/login', 'Cache-Control': 'no-store' });
+      headers.append('Set-Cookie', clearCookies());
+      headers.append('Set-Cookie', `${CSRF_COOKIE}=; Path=/; Secure; SameSite=Lax; Max-Age=0`);
+      return new Response(null, { status: 303, headers });
+    }
+
+    // ---- 本地脚本通道：只认同步密钥，不依赖会话 ----
+    if (url.pathname === '/api/sync') {
+      if (method !== 'POST') return json({ error: '请用 POST' }, 405);
+      const key = request.headers.get('X-Sync-Key') || '';
+      if (!env.SYNC_KEY || !timingSafeEqualStr(key, env.SYNC_KEY)) {
+        return json({ error: '同步密钥不匹配' }, 403);
+      }
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ error: '请求体不是合法 JSON' }, 400);
+      }
+      const uid = String(body.uid || '').trim();
+      const accessToken = String(body.accessToken || '').trim();
+      const claims = jwtClaims(accessToken);
+      if (!accessToken || !claims.sub || !claims.exp || claims.exp * 1000 < Date.now()) {
+        return json({ error: 'accessToken 无效或已过期' }, 400);
+      }
+      if (uid && uid !== claims.sub) return json({ error: 'uid 与令牌不匹配' }, 400);
+      const expiresAt = Number(body.expiresAt) || claims.exp * 1000;
+      const acct = await upsertAccount(env, {
+        uid: uid || claims.sub,
+        accessToken,
+        domain: body.domain || 'www.workbuddy.cn',
+        refreshToken: body.refreshToken || '',
+        expiresAt,
+        refreshExpiresAt: Number(body.refreshExpiresAt) || 0,
+        syncedAt: Date.now(),
+        source: 'local',
+        account: String(body.label || '').slice(0, 24),
+        client: String(body.client || '').slice(0, 40),
+        needAuth: false,
+      });
+      await appendLog(env, `${tag(acct)}SYNC: 凭据已同步，到期 ${new Date(expiresAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}`);
+      return json({ ok: true, id: acct.id, expiresAt, syncedAt: acct.syncedAt });
+    }
+
+    // ---- 会话校验 ----
+    const sess = await readSession(request, env);
+    if (!sess) {
+      if (url.pathname.startsWith('/api/')) return json({ error: '未登录' }, 401);
+      return Response.redirect(url.origin + '/login', 302);
+    }
+    // 写操作：CSRF 双提交 + 同源
+    if (method !== 'GET' && method !== 'HEAD' && !csrfOk(request)) {
+      return json({ error: 'CSRF 校验失败，请刷新页面重试' }, 403);
+    }
+
+    // ---- 账户池 ----
+    if (url.pathname === '/api/accounts') {
+      const [list, active] = await Promise.all([allAccounts(env), activeAccount(env)]);
+      return json({
+        active: active ? active.id : '',
+        accounts: list.map((a) => ({
+          id: a.id,
+          name: a.name || a.account || maskUid(a.uid),
+          account: a.account || '',
+          uid: maskUid(a.uid),
+          source: a.source || '',
+          expiresAt: a.expiresAt,
+          refreshExpiresAt: a.refreshExpiresAt,
+          syncedAt: a.syncedAt,
+          needAuth: !!a.needAuth,
+        })),
+      });
+    }
+
+    if (url.pathname === '/api/accounts/switch' && method === 'POST') {
+      const id = url.searchParams.get('id') || '';
+      const list = await listIndex(env);
+      if (!list.some((a) => a.id === id)) return json({ error: '账户不存在' }, 404);
+      await env.LOGS.put(ACTIVE_KEY, id);
+      return json({ ok: true, active: id });
+    }
+
+    if (url.pathname === '/api/accounts/delete' && method === 'POST') {
+      const id = url.searchParams.get('id') || '';
+      const list = await listIndex(env);
+      const hit = list.find((a) => a.id === id);
+      if (!hit) return json({ error: '账户不存在' }, 404);
+      await deleteAccount(env, id);
+      await appendLog(env, `[${hit.name}] 已移除账户`);
+      return json({ ok: true });
+    }
+
+    // ---- 扫码授权 ----
     if (url.pathname === '/api/auth/start') {
       try {
         const r = await pluginFetch(env, '/v2/plugin/auth/state?platform=workbuddy', { noAuth: true });
@@ -912,7 +1469,6 @@ export default {
       }
     }
 
-    // ---- 授权第二步：轮询扫码/登录结果，成功后写入 KV ----
     if (url.pathname === '/api/auth/poll') {
       const state = url.searchParams.get('state') || '';
       if (!state) return json({ error: '缺少 state' }, 400);
@@ -925,9 +1481,9 @@ export default {
         const j = r.json || {};
         if (j.code === 11217) return json({ status: 'pending' });
         if (j.code === 0 && j.data?.accessToken) {
-          const rec = await saveTokens(env, j.data, { source: 'qr' });
-          await appendLog(env, `AUTH: 账号授权完成 uid=${rec.uid} 到期 ${new Date(rec.expiresAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}`);
-          return json({ status: 'ok', uid: rec.uid, account: rec.account, expiresAt: rec.expiresAt });
+          const acct = await saveTokens(env, j.data, { source: 'qr' });
+          await appendLog(env, `${tag(acct)}AUTH: 授权完成，到期 ${new Date(acct.expiresAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}`);
+          return json({ status: 'ok', id: acct.id, account: acct.account, uid: maskUid(acct.uid), expiresAt: acct.expiresAt });
         }
         return json({ status: 'fail', error: `code=${j.code} ${j.msg || ''}` }, 400);
       } catch (e) {
@@ -935,94 +1491,80 @@ export default {
       }
     }
 
-    // ---- 本地脚本推送凭据（不暴露给浏览器，需 X-Sync-Key）----
-    if (url.pathname === '/api/sync') {
-      if (request.method !== 'POST') return json({ error: '请用 POST' }, 405);
-      const key = request.headers.get('X-Sync-Key') || '';
-      if (!env.SYNC_KEY || key !== env.SYNC_KEY) return json({ error: '同步密钥不匹配' }, 403);
-      let body;
-      try { body = await request.json(); } catch { return json({ error: '请求体不是合法 JSON' }, 400); }
-      const uid = String(body.uid || '').trim();
-      const accessToken = String(body.accessToken || '').trim();
-      if (!uid || accessToken.split('.').length < 3) return json({ error: 'uid 或 accessToken 不合法' }, 400);
-      const expiresAt = Number(body.expiresAt) || tokenExp(accessToken);
-      const rec = {
-        uid,
-        accessToken,
-        domain: body.domain || 'www.workbuddy.cn',
-        refreshToken: body.refreshToken || '',
-        expiresAt,
-        refreshExpiresAt: Number(body.refreshExpiresAt) || 0,
-        syncedAt: Date.now(),
-        client: String(body.client || '').slice(0, 40),
-      };
-      await env.LOGS.put(CRED_KEY, JSON.stringify(rec));
-      await appendLog(env, `SYNC: 凭据已同步，到期 ${new Date(expiresAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}`);
-      return json({ ok: true, expiresAt, syncedAt: rec.syncedAt });
-    }
-
-    // 已移除鉴权：直接访问即可（如需保护请改用 Cloudflare Access）
-
+    // ---- 状态（当前账户） ----
     if (url.pathname === '/api/status') {
-      if (!cred) return json({ connected: false, expired: true, link: { connected: false } });
+      let acct = await activeAccount(env);
+      if (!acct) return json({ connected: false, expired: true, link: { connected: false }, accounts: [] });
+      acct = await refreshAccount(env, acct);
       const [st, bal] = await Promise.all([
-        fetchStatus(cred).catch((e) =>
-          e.code === 'AUTH' ? { expired: true } : { expired: false, error: e.message }
-        ),
-        fetchBalance(cred).catch((e) =>
-          e.code === 'AUTH' ? { expired: true } : { expired: false }
-        ),
+        fetchStatus(acct).catch((e) => (e.code === 'AUTH' ? { expired: true } : { expired: false, error: e.message })),
+        fetchBalance(acct).catch((e) => (e.code === 'AUTH' ? { expired: true } : { expired: false })),
       ]);
       const inf = inferDates(st);
-      const s = {
+      const list = await listIndex(env);
+      return json({
         ...st,
         checkin_dates: inf.dates,
         checkin_dates_inferred: inf.inferred,
         balance: bal.balance,
         groups: bal.groups,
-        token_exp: tokenExp(cred.accessToken),
+        token_exp: tokenExp(acct.accessToken),
+        accounts: list,
         link: {
           connected: true,
-          source: cred._source,
-          authSource: cred.source || '',
-          account: cred.account || '',
-          domain: cred.domain || 'www.workbuddy.cn',
-          expiresAt: cred.expiresAt || tokenExp(cred.accessToken),
-          refreshExpiresAt: cred.refreshExpiresAt || 0,
-          syncedAt: cred.syncedAt || 0,
-          needAuth: !!cred.needAuth,
+          id: acct.id,
+          source: acct.source === 'local' ? 'local' : acct.source || 'qr',
+          account: acct.account || '',
+          name: acct.name || '',
+          domain: acct.domain || 'www.workbuddy.cn',
+          expiresAt: acct.expiresAt || tokenExp(acct.accessToken),
+          refreshExpiresAt: acct.refreshExpiresAt || 0,
+          syncedAt: acct.syncedAt || 0,
+          needAuth: !!acct.needAuth,
         },
-      };
-      return json(s);
+      });
     }
 
+    // ---- 签到（当前账户，或 ?scope=all 全量） ----
     if (url.pathname === '/api/checkin') {
-      if (!cred) return json({ kind: 'error', message: '尚未同步账号凭据，请在本机执行 node wb-bind.cjs' }, 400);
-      let result;
-      try {
-        result = await runCheckin(cred);
-        await appendLog(env, `${result.kind.toUpperCase()}: ${result.message}`);
-      } catch (e) {
-        const kind = e.code === 'AUTH' ? 'AUTH(过期)' : 'ERROR';
-        await appendLog(env, `${kind}: ${e.message}`);
-        result = { kind: 'error', message: e.message };
+      if (method !== 'POST') return json({ error: '请用 POST' }, 405);
+      const scope = url.searchParams.get('scope') || 'active';
+      const targets = scope === 'all' ? await allAccounts(env) : [await activeAccount(env)].filter(Boolean);
+      if (!targets.length) return json({ kind: 'error', message: '账户池为空，请先添加账户' }, 400);
+      const results = [];
+      for (const original of targets) {
+        let acct = original;
+        try {
+          acct = await refreshAccount(env, acct);
+          if (acct.needAuth) {
+            results.push({ id: acct.id, name: acct.name, kind: 'auth', message: '需要重新授权' });
+            await appendLog(env, `${tag(acct)}AUTH(过期): 需重新授权`);
+            continue;
+          }
+          const r = await runCheckin(acct);
+          await appendLog(env, `${tag(acct)}${r.kind.toUpperCase()}: ${r.message}`);
+          results.push({ id: acct.id, name: acct.name, ...r });
+        } catch (e) {
+          const kind = e.code === 'AUTH' ? 'auth' : 'error';
+          await appendLog(env, `${tag(acct)}${kind === 'auth' ? 'AUTH(过期)' : 'ERROR'}: ${e.message}`);
+          results.push({ id: acct.id, name: acct.name, kind, message: e.message });
+        }
       }
-      return json(result);
+      return json(results.length === 1 ? results[0] : { results });
     }
 
-    if (url.pathname === '/api/logs') {
-      return json({ logs: await readLogs(env) });
-    }
+    if (url.pathname === '/api/logs') return json({ logs: await readLogs(env) });
 
     if (url.pathname === '/api/records') {
       const all = (await env.LOGS.get(LOG_KEY)) || '';
-      const records = parseRecords(all).slice(0, 30);
-      return json({ records, stats: computeStats(parseRecords(all)) });
+      const records = parseRecords(all);
+      return json({ records: records.slice(0, 40), stats: computeStats(records) });
     }
 
     if (url.pathname === '/') {
-      return new Response(panelHtml(), {
-        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      const csrf = getCookie(request, CSRF_COOKIE);
+      return new Response(panelHtml(csrf), {
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
       });
     }
 

@@ -2,13 +2,14 @@
 const fs = require('fs');
 const src = fs.readFileSync('src/worker.js', 'utf8');
 
-const a = src.indexOf('function panelHtml() {');
-const b = src.indexOf('// ---------- Worker 入口 ----------');
+const a = src.indexOf('function panelHtml(csrf) {');
+const b = src.indexOf('// ---------- 登录页 ----------');
 const seg = src.slice(a, b);
 const r = seg.indexOf('return `');
 const s1 = seg.indexOf('`', r);
 const s2 = seg.lastIndexOf('`;');
-let html = seg.slice(s1 + 1, s2);
+const CSRF_PLACEHOLDER = '${JSON.stringify(String(csrf || \'\'))}';
+let html = seg.slice(s1 + 1, s2).split(CSRF_PLACEHOLDER).join('"mock-csrf"');
 
 function ymd(d) {
   return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
@@ -41,7 +42,13 @@ window.fetch = function (u) {
       total_credits: 1846, streak_days: 18,
       today_checked_in: true, today_credit: 100,
       active: true, token_exp: NOW + 19 * 864e5,
-      checkin_dates: DATES
+      checkin_dates: DATES,
+      accounts: [
+        { id: 'a1', name: '主账号', uid: '0e32…b019', source: 'qr', expiresAt: NOW + 27 * 864e5, refreshExpiresAt: NOW + 29 * 864e5, syncedAt: NOW - 3600e3, needAuth: false },
+        { id: 'a2', name: '备用号', uid: '7c19…4f2a', source: 'qr', expiresAt: NOW + 26 * 864e5, refreshExpiresAt: NOW + 2 * 864e5, syncedAt: NOW - 7200e3, needAuth: false },
+        { id: 'a3', name: '同事代管', uid: 'b3d8…91ee', source: 'local', expiresAt: NOW + 3 * 864e5, refreshExpiresAt: 0, syncedAt: NOW - 86400e3, needAuth: true }
+      ],
+      link: { connected: true, id: 'a1', name: '主账号', source: 'qr', account: '主账号', expiresAt: NOW + 27 * 864e5, refreshExpiresAt: NOW + 29 * 864e5, syncedAt: NOW - 3600e3, needAuth: false }
     };
   } else if (u.indexOf('/api/records') === 0) {
     body = {

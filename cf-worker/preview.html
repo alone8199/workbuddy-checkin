@@ -1,4 +1,5 @@
 <!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
 <title>签到 · WorkBuddy</title><style>
 *{box-sizing:border-box;margin:0;padding:0}
 :root{
@@ -75,6 +76,41 @@ body{
 .track i{display:block;height:100%;width:0;background:var(--accent);border-radius:99px;
   transition:width .8s cubic-bezier(.16,1,.3,1)}
 .track.low i{background:var(--red)}
+
+/* ---- 账户池 ---- */
+.lbtn{height:32px;padding:0 13px;border:1px solid var(--line);border-radius:8px;background:var(--card);
+  color:var(--ink2);font-size:12px;font-weight:500;cursor:pointer;font-family:inherit;flex:none;
+  transition:background .15s,border-color .15s,color .15s}
+.lbtn:hover{background:var(--accent-s);border-color:#c7d7fe;color:var(--accent)}
+.lbtn:active{background:#e6eeff}
+.lbtn.primary{background:var(--accent);border-color:var(--accent);color:#fff;
+  box-shadow:0 1px 2px rgba(37,99,235,.35)}
+.lbtn.primary:hover{background:var(--accent-d);border-color:var(--accent-d);color:#fff}
+.lbtn:disabled{opacity:.55;cursor:default;box-shadow:none}
+.acbtns{display:flex;gap:8px;flex:none;flex-wrap:wrap}
+.acclist{display:flex;flex-direction:column;gap:8px}
+.accrow{display:flex;align-items:center;gap:11px;border:1px solid var(--line);border-radius:10px;
+  padding:11px 13px;background:var(--soft);transition:border-color .15s,background .15s}
+.accrow.on{border-color:#c7d7fe;background:var(--accent-s)}
+.accrow .ad{width:8px;height:8px;border-radius:99px;background:var(--green);flex:none;
+  box-shadow:0 0 0 3px rgba(18,183,106,.13)}
+.accrow .ad.warn{background:var(--amber);box-shadow:0 0 0 3px rgba(247,144,9,.13)}
+.accrow .ad.bad{background:var(--red);box-shadow:0 0 0 3px rgba(240,68,56,.13)}
+.accrow .abody{min-width:0;flex:1}
+.accrow .an{font-size:12.5px;font-weight:600;color:var(--ink);letter-spacing:-.01em;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.accrow .au{font-size:11px;color:var(--dim);margin-top:2px;font-variant-numeric:tabular-nums;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.accrow .ax{display:flex;gap:6px;align-items:center;flex:none}
+.mini{height:26px;padding:0 9px;border:1px solid var(--line);border-radius:7px;background:var(--card);
+  color:var(--ink2);font-size:11.5px;cursor:pointer;font-family:inherit;transition:.15s}
+.mini:hover{background:var(--accent-s);color:var(--accent);border-color:#c7d7fe}
+.mini.del:hover{background:#fef3f2;color:var(--red);border-color:#fecdca}
+.tag{font-size:10.5px;line-height:1;padding:4px 7px;border-radius:99px;background:var(--line2);color:var(--ink2);flex:none}
+.tag.cur{background:#fff;color:var(--accent);border:1px solid #c7d7fe}
+.exit{margin-left:4px;font-size:11.5px;color:var(--dim);text-decoration:none;padding:3px 8px;
+  border:1px solid var(--line);border-radius:7px;background:var(--card)}
+.exit:hover{color:var(--red);border-color:#fecdca;background:#fef3f2}
 
 /* ---- calendar ---- */
 .sect{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
@@ -227,6 +263,7 @@ body{
     <div class="meta">
       <span class="dot"></span><b id="clock">--:--:--</b>
       <span style="color:#d0d5dd">·</span><span>自动值守</span>
+      <a class="exit" href="/logout">退出</a>
     </div>
   </header>
 
@@ -253,8 +290,22 @@ body{
     <div class="cell"><div class="k">连续签到</div><div class="v"><span id="streak">—</span><em>天</em></div></div>
     <div class="cell"><div class="k">活动累计</div><div class="v"><span id="actsum">—</span><em>分</em></div></div>
     <div class="cell"><div class="k">今日获得</div><div class="v"><span id="tcredit">—</span><em>分</em></div></div>
-    <div class="cell"><div class="k">凭据剩余</div><div class="v"><span id="exp">—</span><em>天</em></div>
+    <div class="cell"><div class="k">令牌剩余</div><div class="v"><span id="exp">—</span><em>天</em></div>
       <div class="track" id="expTrack"><i id="expBar"></i></div></div>
+  </section>
+
+  <section class="sect accs">
+    <div class="sh">
+      <div>
+        <h2>账户池</h2>
+        <div class="cap">已连接 <b id="accCount">—</b> 个账户 · 每日 06:00 全量签到</div>
+      </div>
+      <div class="acbtns">
+        <button class="lbtn" id="accAll" type="button">全部签到</button>
+        <button class="lbtn primary" id="accAdd" type="button">添加账户</button>
+      </div>
+    </div>
+    <div class="acclist" id="acclist"><div class="empty">读取中</div></div>
   </section>
 
   <section class="sect">
@@ -309,7 +360,7 @@ body{
 <div id="toast"><i></i><span id="toastText"></span></div>
 <script>
 var NOW = Date.now();
-var DATES = ["2026-11-22","2026-11-21","2026-11-20","2026-11-18","2026-11-17","2026-11-15","2026-11-14","2026-11-12","2026-11-11","2026-11-10","2026-11-08","2026-11-07","2026-11-05","2026-11-04","2026-11-02","2026-11-01","2026-10-31","2026-10-29","2026-10-28","2026-10-26","2026-10-25","2026-10-23","2026-10-22","2026-10-21","2026-10-19"];
+var DATES = ["2026-12-12","2026-12-11","2026-12-10","2026-12-08","2026-12-07","2026-12-05","2026-12-04","2026-12-02","2026-12-01","2026-11-30","2026-11-28","2026-11-27","2026-11-25","2026-11-24","2026-11-22","2026-11-21","2026-11-20","2026-11-18","2026-11-17","2026-11-15","2026-11-14","2026-11-12","2026-11-11","2026-11-10","2026-11-08"];
 window.fetch = function (u) {
   var body;
   if (u.indexOf('/api/status') === 0) {
@@ -324,7 +375,13 @@ window.fetch = function (u) {
       total_credits: 1846, streak_days: 18,
       today_checked_in: true, today_credit: 100,
       active: true, token_exp: NOW + 19 * 864e5,
-      checkin_dates: DATES
+      checkin_dates: DATES,
+      accounts: [
+        { id: 'a1', name: '主账号', uid: '0e32…b019', source: 'qr', expiresAt: NOW + 27 * 864e5, refreshExpiresAt: NOW + 29 * 864e5, syncedAt: NOW - 3600e3, needAuth: false },
+        { id: 'a2', name: '备用号', uid: '7c19…4f2a', source: 'qr', expiresAt: NOW + 26 * 864e5, refreshExpiresAt: NOW + 2 * 864e5, syncedAt: NOW - 7200e3, needAuth: false },
+        { id: 'a3', name: '同事代管', uid: 'b3d8…91ee', source: 'local', expiresAt: NOW + 3 * 864e5, refreshExpiresAt: 0, syncedAt: NOW - 86400e3, needAuth: true }
+      ],
+      link: { connected: true, id: 'a1', name: '主账号', source: 'qr', account: '主账号', expiresAt: NOW + 27 * 864e5, refreshExpiresAt: NOW + 29 * 864e5, syncedAt: NOW - 3600e3, needAuth: false }
     };
   } else if (u.indexOf('/api/records') === 0) {
     body = {
@@ -348,8 +405,18 @@ window.fetch = function (u) {
 };
 </script><script>
 var $ = function(id){ return document.getElementById(id); };
+var CSRF = "mock-csrf";
 function api(p){
-  return fetch(p, {method: p === '/api/checkin' ? 'POST' : 'GET'}).then(function(r){ return r.json(); });
+  return fetch(p, {method: 'GET', credentials: 'same-origin'}).then(function(r){
+    if (r.status === 401) { location.href = '/login'; throw new Error('未登录'); }
+    return r.json();
+  });
+}
+function post(p){
+  return fetch(p, {method: 'POST', credentials: 'same-origin', headers: {'X-CSRF': CSRF}}).then(function(r){
+    if (r.status === 401) { location.href = '/login'; throw new Error('未登录'); }
+    return r.json();
+  });
 }
 function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
 function fmt(n){ var v = Math.floor(Number(n) || 0); return v.toLocaleString('en-US'); }
@@ -448,7 +515,8 @@ function renderHeat(s){
   }
   $('cal').innerHTML = cells.join('');
   $('calYm').textContent = y + '年' + (m + 1) + '月';
-  $('heatcap').textContent = monthDays + ' 天 / 共 ' + total + ' 天';
+  $('heatcap').textContent = monthDays + ' 天 / 共 ' + total + ' 天'
+    + (s && s.checkin_dates_inferred ? '（按连续天数推算）' : '');
   $('prevM').disabled = calOffset <= -24;
   $('nextM').disabled = calOffset >= 0;
 
@@ -480,8 +548,10 @@ $('nextM').onclick = function(){
 
 function load(){
   return api('/api/status').then(function(s){
-    var bal = Number(s.balance) || 0;
-    countUp($('bal'), bal);
+    renderAccounts(s);
+
+    if (s.connected === false) { $('bal').textContent = '—'; }
+    else { countUp($('bal'), Number(s.balance) || 0); }
 
     var g = (s.groups || []).filter(function(x){ return x && x.name; });
     $('groups').innerHTML = g.length
@@ -495,7 +565,12 @@ function load(){
     $('actsum').textContent = s.total_credits != null ? fmt(s.total_credits) : '—';
 
     var word = $('stWord'), note = $('stNote'), go = $('go'), tc = $('tcredit');
-    if (s.expired){
+    if (s.connected === false){
+      word.className = 'st-word bad'; word.textContent = '账号未连接';
+      note.textContent = '执行 node wb-bind.cjs 自动授权并同步';
+      go.disabled = true; go.textContent = '不可用';
+      tc.textContent = '—';
+    } else if (s.expired){
       word.className = 'st-word bad'; word.textContent = '凭据已过期';
       note.textContent = '需要重新导出 accessToken';
       go.disabled = true; go.textContent = '不可用';
@@ -541,10 +616,127 @@ function load(){
   });
 }
 
+var authState = null, authTimer = null, authDeadline = 0;
+
+var ACCLIST = [];
+
+function fmtStamp(ms){
+  if (!ms) return '—';
+  return new Date(ms).toLocaleString('zh-CN', {hour12:false, month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'});
+}
+
+function renderAccounts(s){
+  var list = (s && s.accounts) || [];
+  ACCLIST = list;
+  $('accCount').textContent = list.length;
+  if (!list.length){
+    $('acclist').innerHTML = '<div class="empty">还没有账户。点右上「添加账户」，扫码授权后自动绑定。</div>';
+    return;
+  }
+  var cur = (s.link && s.link.id) || '';
+  $('acclist').innerHTML = list.map(function(a){
+    var left = a.refreshExpiresAt
+      ? Math.max(0, Math.floor((a.refreshExpiresAt - Date.now()) / 864e5))
+      : (a.expiresAt ? Math.max(0, Math.floor((a.expiresAt - Date.now()) / 864e5)) : null);
+    var dot = a.needAuth ? 'bad' : (left != null && left <= 3 ? 'warn' : 'ok');
+    var bits = [a.uid || ''];
+    if (left != null) bits.push('续期权 ' + left + ' 天');
+    if (a.needAuth) bits.push('需重新授权');
+    bits.push('同步于 ' + fmtStamp(a.syncedAt));
+    var isCur = a.id === cur;
+    return '<div class="accrow ' + (isCur ? 'on' : '') + '">'
+      + '<span class="ad ' + dot + '"></span>'
+      + '<div class="abody"><div class="an">' + esc(a.name || a.account || '账户') + '</div>'
+      + '<div class="au">' + esc(bits.join(' · ')) + '</div></div>'
+      + '<div class="ax">' + (isCur ? '<span class="tag cur">当前</span>'
+          : '<button class="mini" data-sw="' + a.id + '" type="button">切换</button>')
+      + '<button class="mini del" data-del="' + a.id + '" type="button">移除</button></div></div>';
+  }).join('');
+
+  Array.prototype.forEach.call(document.querySelectorAll('[data-sw]'), function(b){
+    b.onclick = function(){
+      b.disabled = true;
+      post('/api/accounts/switch?id=' + encodeURIComponent(b.dataset.sw))
+        .then(function(){ toast('已切换账户'); load(); })
+        .catch(function(){ b.disabled = false; toast('切换失败', true); });
+    };
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-del]'), function(b){
+    b.onclick = function(){
+      if (!confirm('确定移除该账户？令牌会从服务器删除。')) return;
+      b.disabled = true;
+      post('/api/accounts/delete?id=' + encodeURIComponent(b.dataset.del))
+        .then(function(){ toast('已移除'); load(); })
+        .catch(function(){ b.disabled = false; toast('移除失败', true); });
+    };
+  });
+}
+
+function startAuth(){
+  var btn = $('accAdd');
+  btn.disabled = true; btn.textContent = '等待确认';
+  post('/api/auth/start').then(function(d){
+    if (!d.authUrl) throw new Error(d.error || '申请登录态失败');
+    authState = d.state;
+    authDeadline = Date.now() + 5 * 60000;
+    var w = window.open(d.authUrl, '_blank', 'noopener,noreferrer');
+    toast(w ? '已打开登录页，扫码或登录后自动绑定' : '请允许弹窗，或手动打开登录页');
+    if (!w) $('acclist').insertAdjacentHTML('afterbegin',
+      '<div class="accrow"><div class="abody"><div class="an">等待授权</div>'
+      + '<div class="au"><a href="' + esc(d.authUrl) + '" target="_blank" rel="noopener noreferrer">点此打开 WorkBuddy 登录页</a></div></div></div>');
+    pollAuth();
+  }).catch(function(e){
+    toast(e.message || '授权初始化失败', true);
+    btn.disabled = false; btn.textContent = '添加账户';
+  });
+}
+
+function pollAuth(){
+  clearTimeout(authTimer);
+  if (!authState) return;
+  if (Date.now() > authDeadline){
+    authState = null;
+    $('accAdd').disabled = false; $('accAdd').textContent = '添加账户';
+    toast('授权超时，可重试', true);
+    return;
+  }
+  post('/api/auth/poll?state=' + encodeURIComponent(authState)).then(function(d){
+    if (d.status === 'ok'){
+      authState = null;
+      toast('授权成功：' + (d.account || d.uid || '账户已绑定'));
+      $('accAdd').disabled = false; $('accAdd').textContent = '添加账户';
+      load();
+      return;
+    }
+    if (d.status === 'fail'){
+      authState = null;
+      $('accAdd').disabled = false; $('accAdd').textContent = '添加账户';
+      toast(d.error || '授权失败', true);
+      return;
+    }
+    authTimer = setTimeout(pollAuth, 2500);
+  }).catch(function(){
+    authTimer = setTimeout(pollAuth, 4000);
+  });
+}
+
+$('accAdd').onclick = startAuth;
+$('accAll').onclick = function(){
+  var b = $('accAll');
+  b.disabled = true; b.textContent = '签到中';
+  post('/api/checkin?scope=all').then(function(r){
+    var list = (r && r.results) || [];
+    var ok = list.filter(function(x){ return x.kind === 'success' || x.kind === 'already'; }).length;
+    toast('已处理 ' + list.length + ' 个账户，成功 ' + ok + ' 个', ok !== list.length);
+    b.disabled = false; b.textContent = '全部签到';
+    load();
+  }).catch(function(){ toast('签到请求失败', true); b.disabled = false; b.textContent = '全部签到'; });
+};
+
 $('go').onclick = function(){
   var b = $('go');
   b.disabled = true; b.textContent = '签到中';
-  api('/api/checkin').then(function(r){
+  post('/api/checkin').then(function(r){
     var ok = r && (r.kind === 'success' || r.kind === 'already');
     toast(r && r.message ? r.message : '已提交', !ok);
     if (ok){
