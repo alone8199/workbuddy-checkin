@@ -1,13 +1,16 @@
 // WorkBuddy 每日签到 - Cloudflare Worker 版
 // 路由:
-//   GET  /            面板（无 key 显示登录页）
-//   GET  /api/status  状态 + 余额
-//   POST /api/checkin 执行签到
+//   GET  /            面板
+//   GET  /api/status  状态 + 余额 + 账号连接信息
+//   POST /api/checkin 手动签到
+//   POST /api/sync    本地脚本推送凭据（X-Sync-Key 校验）
 //   GET  /api/logs    最近日志
-// 鉴权: ?key= 或 header X-Key（与原面板一致）
+//   GET  /api/records 结构化签到记录
+// 凭据来源: KV(credentials) 优先，secret CREDENTIALS 兜底
 import { runCheckin, fetchStatus, fetchBalance, tokenExp } from './checkin.js';
 
 const LOG_KEY = 'checkin.log';
+const CRED_KEY = 'credentials';
 const MAX_LOG_LINES = 200;
 
 function nowCN() {
@@ -31,6 +34,40 @@ async function appendLog(env, msg) {
 async function readLogs(env, tail = 50) {
   const all = (await env.LOGS.get(LOG_KEY)) || '';
   return all.trim().split('\n').filter(Boolean).slice(-tail).join('\n');
+}
+
+// 上游 checkin_dates 可能为 null（赛季切换后接口只给 streak_days）。
+// 连续签到天数等价于“截至今天/昨天连续 N 天都签过”，据此反推最近签到日期。
+function inferDates(st) {
+  if (Array.isArray(st.checkin_dates) && st.checkin_dates.length) {
+    return { dates: st.checkin_dates, inferred: false };
+  }
+  const streak = Number(st.streak_days) || 0;
+  if (!streak) return { dates: [], inferred: false };
+  const base = st.today_checked_in ? new Date() : new Date(Date.now() - 864e5);
+  const out = [];
+  const pad = (n) => String(n).padStart(2, '0');
+  for (let i = 0; i < Math.min(streak, 366); i++) {
+    const d = new Date(base.getFullYear(), base.getMonth(), base.getDate() - i);
+    out.push(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`);
+  }
+  return { dates: out.reverse(), inferred: true };
+}
+
+// ---------- 凭据：KV（本地自动同步）优先，secret 兜底 ----------
+async function getCred(env) {
+  try {
+    const raw = await env.LOGS.get(CRED_KEY);
+    if (raw) {
+      const o = JSON.parse(raw);
+      if (o && o.accessToken) return { ...o, _source: 'kv' };
+    }
+  } catch {}
+  try {
+    const o = JSON.parse(env.CREDENTIALS);
+    if (o && o.accessToken) return { ...o, _source: 'env' };
+  } catch {}
+  return null;
 }
 
 // 从日志解析结构化签到记录。日志行格式: [时间] KIND: message
@@ -149,6 +186,23 @@ body{
 .track i{display:block;height:100%;width:0;background:var(--accent);border-radius:99px;
   transition:width .8s cubic-bezier(.16,1,.3,1)}
 .track.low i{background:var(--red)}
+
+/* ---- 账号连接条 ---- */
+.linkbar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
+  background:var(--card);border:1px solid var(--line);border-radius:12px;margin-top:12px;padding:13px 16px;
+  box-shadow:0 1px 2px rgba(16,24,40,.03)}
+.linkbar .lhp{display:flex;align-items:center;gap:10px;min-width:0}
+.ldot{width:8px;height:8px;border-radius:99px;background:var(--faint);flex:none}
+.ldot.ok{background:var(--green);box-shadow:0 0 0 3px rgba(18,183,106,.14)}
+.ldot.warn{background:var(--amber);box-shadow:0 0 0 3px rgba(247,144,9,.14)}
+.ldot.bad{background:var(--red);box-shadow:0 0 0 3px rgba(240,68,56,.14)}
+.linkbar .lt{font-size:12.5px;font-weight:600;color:var(--ink);letter-spacing:-.01em}
+.linkbar .lsub{font-size:11.5px;color:var(--dim);margin-top:2px;font-variant-numeric:tabular-nums}
+.lbtn{height:32px;padding:0 13px;border:1px solid var(--line);border-radius:8px;background:var(--card);
+  color:var(--ink2);font-size:12px;font-weight:500;cursor:pointer;font-family:inherit;flex:none;
+  transition:background .15s,border-color .15s,color .15s}
+.lbtn:hover{background:var(--accent-s);border-color:#c7d7fe;color:var(--accent)}
+.lbtn:active{background:#e6eeff}
 
 /* ---- calendar ---- */
 .sect{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
@@ -331,6 +385,17 @@ body{
       <div class="track" id="expTrack"><i id="expBar"></i></div></div>
   </section>
 
+  <section class="linkbar">
+    <div class="lhp">
+      <span class="ldot" id="lkDot"></span>
+      <div>
+        <div class="lt" id="lkTitle">账号连接</div>
+        <div class="lsub" id="lkSub">读取中…</div>
+      </div>
+    </div>
+    <button class="lbtn" id="lkBtn" type="button">同步凭据</button>
+  </section>
+
   <section class="sect">
     <div class="sh">
       <div>
@@ -483,7 +548,8 @@ function renderHeat(s){
   }
   $('cal').innerHTML = cells.join('');
   $('calYm').textContent = y + '年' + (m + 1) + '月';
-  $('heatcap').textContent = monthDays + ' 天 / 共 ' + total + ' 天';
+  $('heatcap').textContent = monthDays + ' 天 / 共 ' + total + ' 天'
+    + (s && s.checkin_dates_inferred ? '（按连续天数推算）' : '');
   $('prevM').disabled = calOffset <= -24;
   $('nextM').disabled = calOffset >= 0;
 
@@ -515,8 +581,24 @@ $('nextM').onclick = function(){
 
 function load(){
   return api('/api/status').then(function(s){
-    var bal = Number(s.balance) || 0;
-    countUp($('bal'), bal);
+    var lk = s.link || {}, dot = $('lkDot');
+    if (!lk.connected){
+      dot.className = 'ldot bad';
+      $('lkTitle').textContent = '账号未连接';
+      $('lkSub').textContent = '在本机项目目录执行 node wb-bind.cjs 完成授权';
+    } else {
+      var left = lk.expiresAt ? Math.max(0, Math.floor((lk.expiresAt - Date.now()) / 864e5)) : null;
+      var when = lk.syncedAt
+        ? new Date(lk.syncedAt).toLocaleString('zh-CN', {hour12:false, month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'})
+        : '—';
+      dot.className = 'ldot ' + (left != null && left <= 3 ? 'warn' : 'ok');
+      $('lkTitle').textContent = '账号已连接';
+      $('lkSub').textContent = (lk.source === 'kv' ? '本地自动同步' : 'Secret 兜底')
+        + ' · 同步于 ' + when + (left != null ? ' · 凭据剩 ' + left + ' 天' : '');
+    }
+
+    if (s.connected === false) { $('bal').textContent = '—'; }
+    else { countUp($('bal'), Number(s.balance) || 0); }
 
     var g = (s.groups || []).filter(function(x){ return x && x.name; });
     $('groups').innerHTML = g.length
@@ -530,7 +612,12 @@ function load(){
     $('actsum').textContent = s.total_credits != null ? fmt(s.total_credits) : '—';
 
     var word = $('stWord'), note = $('stNote'), go = $('go'), tc = $('tcredit');
-    if (s.expired){
+    if (s.connected === false){
+      word.className = 'st-word bad'; word.textContent = '账号未连接';
+      note.textContent = '执行 node wb-bind.cjs 自动授权并同步';
+      go.disabled = true; go.textContent = '不可用';
+      tc.textContent = '—';
+    } else if (s.expired){
       word.className = 'st-word bad'; word.textContent = '凭据已过期';
       note.textContent = '需要重新导出 accessToken';
       go.disabled = true; go.textContent = '不可用';
@@ -576,6 +663,17 @@ function load(){
   });
 }
 
+$('lkBtn').onclick = function(){
+  var cmd = 'node wb-bind.cjs';
+  if (navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(cmd).then(function(){
+      toast('已复制：' + cmd + '，在本机项目目录执行即可自动同步');
+    }, function(){ toast('在本机项目目录执行：' + cmd, true); });
+  } else {
+    toast('在本机项目目录执行：' + cmd, true);
+  }
+};
+
 $('go').onclick = function(){
   var b = $('go');
   b.disabled = true; b.textContent = '签到中';
@@ -604,7 +702,11 @@ load(); setInterval(load, 60000);
 export default {
   // 定时触发（Cron Triggers）
   async scheduled(event, env, ctx) {
-    const cred = JSON.parse(env.CREDENTIALS);
+    const cred = await getCred(env);
+    if (!cred) {
+      await appendLog(env, 'ERROR: 尚未同步账号凭据，跳过本次签到（本机执行 node wb-bind.cjs）');
+      return;
+    }
     // 短随机延迟，模拟原 random.sh 的分散效果（Workers 里不宜长 sleep）
     const delay = Math.floor(Math.random() * 5000);
     await new Promise((r) => setTimeout(r, delay));
@@ -621,16 +723,37 @@ export default {
   // HTTP 面板
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    let cred;
-    try {
-      cred = JSON.parse(env.CREDENTIALS);
-    } catch {
-      return json({ error: '未配置 CREDENTIALS secret' }, 500);
+    const cred = await getCred(env);
+
+    // ---- 本地脚本推送凭据（不暴露给浏览器，需 X-Sync-Key）----
+    if (url.pathname === '/api/sync') {
+      if (request.method !== 'POST') return json({ error: '请用 POST' }, 405);
+      const key = request.headers.get('X-Sync-Key') || '';
+      if (!env.SYNC_KEY || key !== env.SYNC_KEY) return json({ error: '同步密钥不匹配' }, 403);
+      let body;
+      try { body = await request.json(); } catch { return json({ error: '请求体不是合法 JSON' }, 400); }
+      const uid = String(body.uid || '').trim();
+      const accessToken = String(body.accessToken || '').trim();
+      if (!uid || accessToken.split('.').length < 3) return json({ error: 'uid 或 accessToken 不合法' }, 400);
+      const expiresAt = Number(body.expiresAt) || tokenExp(accessToken);
+      const rec = {
+        uid,
+        accessToken,
+        domain: body.domain || 'www.workbuddy.cn',
+        refreshToken: body.refreshToken || '',
+        expiresAt,
+        syncedAt: Date.now(),
+        client: String(body.client || '').slice(0, 40),
+      };
+      await env.LOGS.put(CRED_KEY, JSON.stringify(rec));
+      await appendLog(env, `SYNC: 凭据已同步，到期 ${new Date(expiresAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}`);
+      return json({ ok: true, expiresAt, syncedAt: rec.syncedAt });
     }
 
     // 已移除鉴权：直接访问即可（如需保护请改用 Cloudflare Access）
 
     if (url.pathname === '/api/status') {
+      if (!cred) return json({ connected: false, expired: true, link: { connected: false } });
       const [st, bal] = await Promise.all([
         fetchStatus(cred).catch((e) =>
           e.code === 'AUTH' ? { expired: true } : { expired: false, error: e.message }
@@ -639,11 +762,27 @@ export default {
           e.code === 'AUTH' ? { expired: true } : { expired: false }
         ),
       ]);
-      const s = { ...st, balance: bal.balance, groups: bal.groups, token_exp: tokenExp(cred.accessToken) };
+      const inf = inferDates(st);
+      const s = {
+        ...st,
+        checkin_dates: inf.dates,
+        checkin_dates_inferred: inf.inferred,
+        balance: bal.balance,
+        groups: bal.groups,
+        token_exp: tokenExp(cred.accessToken),
+        link: {
+          connected: true,
+          source: cred._source,
+          domain: cred.domain || 'www.workbuddy.cn',
+          expiresAt: cred.expiresAt || tokenExp(cred.accessToken),
+          syncedAt: cred.syncedAt || 0,
+        },
+      };
       return json(s);
     }
 
     if (url.pathname === '/api/checkin') {
+      if (!cred) return json({ kind: 'error', message: '尚未同步账号凭据，请在本机执行 node wb-bind.cjs' }, 400);
       let result;
       try {
         result = await runCheckin(cred);

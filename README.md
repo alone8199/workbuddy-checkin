@@ -28,6 +28,7 @@
 | 顶部 | 积分余额大数字 + 各额度分组（平台奖励 / 套餐基础 / 套餐赠送 / 购买积分） |
 | 右上 | 今日状态（已签到 / 待签到 / 活动未开启 / 凭据过期）+ **立即签到** 按钮 + 上次与下次执行时间 |
 | 指标条 | 连续签到、活动累计、今日获得、凭据剩余（带进度条） |
+| 账号连接 | 绿点表示凭据已由本机自动同步，显示同步时间与剩余天数；右侧「同步凭据」按钮复制授权命令 |
 | 签到日历 | 月历热力图，已签到高亮，未来日期虚线；`‹ 2026年11月 ›` 可往前翻 24 个月；右侧显示本月签到 / 覆盖率 / 最长连续 |
 | 底部标签页 | 签到记录、统计、运行日志 |
 
@@ -36,9 +37,17 @@
 ### 0. 你需要准备
 
 - 一个 Cloudflare 账号（免费版即可）
-- 一份 WorkBuddy 账号凭据：`uid` + `accessToken`
+- 本机装了 WorkBuddy 客户端并已登录（凭据由 `wb-bind.cjs` 自动读取，不需要手工复制 token）
 
-凭据从本机已登录的 WorkBuddy 客户端导出，脚本在本仓库根目录：
+凭据的两种取法，推荐第一种：
+
+```bash
+node wb-bind.cjs --check      # 只读本机客户端的凭据并显示状态（不推送、不重启客户端）
+```
+
+它会离线解密客户端本地保存的授权信息，直接拿到 `uid` / `accessToken` / `refreshToken`，全程不需要关闭 WorkBuddy。
+
+如果只是想生成一份 `credentials.json`（老流程，需要重启客户端），仍可用：
 
 ```bash
 node wb-export-token.cjs      # 生成 credentials.json
@@ -51,7 +60,7 @@ node wb-export-token.cjs --find                        # 只打印定位到的�
 node wb-export-token.cjs --exe "D:\WB\WorkBuddy\WorkBuddy.exe"   # 实在找不到就手动指定
 ```
 
-> 运行前先退出 WorkBuddy：脚本会关掉它，再以 `--inspect` 重启来读取 token，导出完成后客户端保持运行。
+> `wb-export-token.cjs` 会先关闭客户端，再以 `--inspect` 重启来读取 token，导出完成后客户端保持运行。日常授权请优先用 `wb-bind.cjs`。
 
 内容形如：
 
@@ -59,7 +68,7 @@ node wb-export-token.cjs --exe "D:\WB\WorkBuddy\WorkBuddy.exe"   # 实在找不�
 { "uid": "你的uid", "accessToken": "你的token", "domain": "www.workbuddy.cn" }
 ```
 
-> `accessToken` 等同于账号密码，不要提交到任何仓库、不要发到群里。本仓库的 `.gitignore` 已经屏蔽了 `credentials.json`。
+> `accessToken` 等同于账号密码，不要提交到任何仓库、不要发到群里。本仓库的 `.gitignore` 已经屏蔽了 `credentials.json` 与 `.cache/`。
 
 ### 1. 克隆并安装
 
@@ -84,13 +93,19 @@ binding = "LOGS"
 id = "刚刚拿到的 id"
 ```
 
-### 3. 写入凭据
+### 3. 生成同步密钥
 
 ```bash
-npx wrangler secret put CREDENTIALS
+# 任取一串强随机串
+node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"
+
+cd cf-worker
+npx wrangler secret put SYNC_KEY     # 粘贴上面那串
 ```
 
-粘贴刚才那份 JSON，回车。凭据存在 Cloudflare 的 Secret 里，不进代码、不进仓库。
+这个密钥只用于「本机 → Worker」推送凭据，不进面板、不进浏览器。
+
+> 也可以继续用 `npx wrangler secret put CREDENTIALS` 手工写死凭据（JSON），Worker 会优先用 KV 里自动同步的那份，Secret 只作兜底。
 
 ### 4. 部署
 
@@ -98,7 +113,22 @@ npx wrangler secret put CREDENTIALS
 npm run deploy
 ```
 
-终端会打印你的面板地址，形如 `https://wb-checkin.<你的子域>.workers.dev/`，打开就能用。
+终端会打印面板地址。本项目已绑定自有二级域名，线上入口是 **https://wb.neob.dpdns.org/**（`wrangler.toml` 里的 `routes` + `custom_domain = true`，DNS 记录由 Workers 自动创建）。
+
+### 5. 授权并同步凭据（一条命令，之后无需再管）
+
+```bash
+node wb-bind.cjs --url https://wb.neob.dpdns.org --key <上一步的 SYNC_KEY>
+```
+
+它会离线读取本机 WorkBuddy 客户端里的凭据（不需要重启客户端、不需要复制 token），解密后推送到 Worker 的 KV。看到「已同步到 …」即完成，刷新面板顶部会出现绿点「账号已连接 · 本地自动同步」。
+
+凭据有效期约 28 天，到期前重跑一次即可；也可以让它按计划自动跑：
+
+```bash
+node wb-bind.cjs --install     # 注册 Windows 计划任务，每 3 天自动同步一次
+node wb-bind.cjs --check       # 只看本机凭据状态，不推送
+```
 
 ## 日常使用
 
@@ -109,7 +139,7 @@ npm run deploy
 ## 常见问题
 
 **面板显示「凭据已过期」**
-`accessToken` 到期了。在本机重新跑 `node wb-export-token.cjs`，再执行一次 `npx wrangler secret put CREDENTIALS` 覆盖旧值即可，不用重新部署。
+`accessToken` 到期了。在本机跑一次 `node wb-bind.cjs`（会自动读最新凭据并推送），不需要再手工上 Secret。若客户端本身也已退出登录，脚本会自动拉起 WorkBuddy 让你登录，登录完成后自动继续。
 
 **余额显示 0 或「连接失败」**
 先确认 `CREDENTIALS` 里的 `uid` / `accessToken` 没写错、`domain` 是 `www.workbuddy.cn`。凭据没问题的话，多半是请求被上游拦了——本项目的请求都带浏览器 User-Agent，若你改动过 `checkin.js` 的请求头，注意别把它删掉。
@@ -146,7 +176,8 @@ npm run tail     # 看线上实时日志
 ├── wb-checkin-server.cjs      Node 版签到主程序（单次执行）
 ├── wb-panel.cjs               Node 版面板（端口 7777，?key= 鉴权）
 ├── wb-checkin-random.sh       服务器 cron 入口：随机延迟 0~60 分钟后执行
-├── wb-export-token.cjs        从本机客户端导出 accessToken（自动定位安装目录）
+├── wb-bind.cjs                账号授权 + 凭据自动同步（离线解密客户端凭据 → 推送 Worker KV）
+├── wb-export-token.cjs        从本机客户端导出 accessToken（自动定位安装目录，需重启客户端）
 ├── decrypt-auth.cjs           解密本地保存的认证信息
 └── wb-inspect.mjs             调试：查看账号与活动状态
 ```

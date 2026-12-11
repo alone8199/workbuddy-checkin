@@ -3,6 +3,13 @@ main = "src/worker.js"
 compatibility_date = "2024-09-01"
 compatibility_flags = ["nodejs_compat"]
 
+# 绑定自有域名（Cloudflare 托管的二级域名，DNS 记录由 Workers 自动创建）
+routes = [
+  { pattern = "wb.neob.dpdns.org", custom_domain = true }
+]
+# 同时保留 workers.dev 入口
+workers_dev = true
+
 # 每日定时触发。Cron 用 UTC 时间，这里 22:00 UTC = 北京时间次日 06:00。
 # Worker 触发后会再做 0~5 秒短随机延迟。若想更分散，可加多条 cron 或改 worker.js 里的延迟。
 [triggers]
