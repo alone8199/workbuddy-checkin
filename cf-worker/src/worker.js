@@ -16,12 +16,18 @@ const PLUGIN_HOST = 'https://www.workbuddy.cn';
 const PLUGIN_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
-function nowCN() {
-  // 用北京时间的可读时间戳
+function nowCN() {  // 用北京时间的可读时间戳
   return new Date().toLocaleString('zh-CN', {
     hour12: false,
     timeZone: 'Asia/Shanghai',
   });
+}
+
+// 距到期还有几天（向下取整，最小 0）
+function daysLeft(ms) {
+  const n = Number(ms) || 0;
+  if (!n) return 0;
+  return Math.max(0, Math.floor((n - Date.now()) / 864e5));
 }
 
 // ---------- 日志（KV 持久化，替代原 checkin.log） ----------
@@ -309,7 +315,7 @@ async function refreshAccount(env, acct) {
       { ...j.data, uid: acct.uid, refreshToken: j.data.refreshToken || acct.refreshToken },
       { source: 'refresh', account: acct.account, uid: acct.uid }
     );
-    await appendLog(env, `${tag(acct)}REFRESH_OK: 令牌已自动续期`);
+    await appendLog(env, `${tag(acct)}REFRESH_OK: 令牌已自动续期（剩 ${daysLeft(saved.expiresAt)} 天）`);
     return { ...saved, name: acct.name };
   } catch (e) {
     await appendLog(env, `${tag(acct)}REFRESH_FAIL: ${e.message}`);
@@ -487,22 +493,22 @@ const csrfSetCookie = (csrf) =>
 const clearCookies = () => `${SESS_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
 
 
-// 从日志解析结构化签到记录。日志行格式: [时间] KIND: message
+// 从日志解析结构化签到记录。日志行格式: [时间] [账户名] KIND: message
+// 只保留与签到结果相关的记录，同步/续期之类的运维行只在「运行日志」里看。
 function parseRecords(raw) {
   const lines = (raw || '').trim().split('\n').filter(Boolean);
   const records = [];
+  const KEEP = new Set(['success', 'already', 'auth', 'inactive', 'ended', 'fail']);
   for (const line of lines) {
-    const m = line.match(/^\[([^\]]+)\]\s*(\w+)(?:\(([^)]*)\))?:\s*(.*)$/);
+    const m = line.match(/^\[([^\]]+)\]\s*(?:\[([^\]]+)\]\s*)?([A-Za-z_]+)(?:\(([^)]*)\))?:\s*(.*)$/);
     if (!m) continue;
-    const [, time, rawKind, , message] = m;
+    const [, time, tagName, rawKind, , message] = m;
     let kind = rawKind.toLowerCase();
     if (kind === 'ok') kind = 'already';
-    else if (kind === 'success') kind = 'success';
-    else if (kind === 'auth') kind = 'auth';
     else if (kind === 'exit') kind = message.includes('过期') ? 'auth' : 'inactive';
-    else if (kind === 'fail') kind = 'fail';
     else if (kind === 'error') kind = 'fail';
-    records.push({ time, kind, message });
+    if (!KEEP.has(kind)) continue;
+    records.push({ time, kind, message, account: tagName || '' });
   }
   return records.reverse(); // 最新在前
 }
@@ -941,7 +947,7 @@ function recRow(r){
   var t = String(r.time || '');
   var short = t.length >= 16 ? t.slice(5, 16) : t;
   return '<div class="rec"><div class="t">' + esc(short) + '</div>'
-       + '<div class="m">' + esc(r.message) + '</div>'
+       + '<div class="m">' + esc((r.account ? r.account + ' · ' : '') + r.message) + '</div>'
        + '<div class="b ' + cls + '"><i></i>' + label + '</div></div>';
 }
 
@@ -1125,7 +1131,6 @@ function renderAccounts(s){
     var bits = [a.uid || ''];
     if (left != null) bits.push('续期权 ' + left + ' 天');
     if (a.needAuth) bits.push('需重新授权');
-    bits.push('同步于 ' + fmtStamp(a.syncedAt));
     var isCur = a.id === cur;
     return '<div class="accrow ' + (isCur ? 'on' : '') + '">'
       + '<span class="ad ' + dot + '"></span>'
@@ -1403,7 +1408,7 @@ export default {
         client: String(body.client || '').slice(0, 40),
         needAuth: false,
       });
-      await appendLog(env, `${tag(acct)}SYNC: 凭据已同步，到期 ${new Date(expiresAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}`);
+      await appendLog(env, `${tag(acct)}SYNC: 凭据已同步（剩 ${daysLeft(expiresAt)} 天）`);
       return json({ ok: true, id: acct.id, expiresAt, syncedAt: acct.syncedAt });
     }
 
@@ -1482,7 +1487,7 @@ export default {
         if (j.code === 11217) return json({ status: 'pending' });
         if (j.code === 0 && j.data?.accessToken) {
           const acct = await saveTokens(env, j.data, { source: 'qr' });
-          await appendLog(env, `${tag(acct)}AUTH: 授权完成，到期 ${new Date(acct.expiresAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}`);
+          await appendLog(env, `${tag(acct)}AUTH: 授权完成（剩 ${daysLeft(acct.expiresAt)} 天）`);
           return json({ status: 'ok', id: acct.id, account: acct.account, uid: maskUid(acct.uid), expiresAt: acct.expiresAt });
         }
         return json({ status: 'fail', error: `code=${j.code} ${j.msg || ''}` }, 400);

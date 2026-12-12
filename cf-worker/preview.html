@@ -386,7 +386,7 @@ window.fetch = function (u) {
   } else if (u.indexOf('/api/records') === 0) {
     body = {
       records: [
-        { time: '2026-11-22 06:12:03', kind: 'success', message: '签到成功 +100积分 连续18天 总积分1846' },
+        { time: '2026-11-22 06:12:03', kind: 'success', message: '签到成功 +100积分 连续18天 总积分1846', account: '主账号' },
         { time: '2026-11-21 06:31:44', kind: 'already', message: '今日已签到 连续17天 总积分1746' },
         { time: '2026-11-20 06:05:12', kind: 'success', message: '签到成功 +100积分 连续16天 总积分1646' },
         { time: '2026-11-19 06:22:51', kind: 'success', message: '签到成功 +100积分 连续15天 总积分1546' }
@@ -458,7 +458,7 @@ function recRow(r){
   var t = String(r.time || '');
   var short = t.length >= 16 ? t.slice(5, 16) : t;
   return '<div class="rec"><div class="t">' + esc(short) + '</div>'
-       + '<div class="m">' + esc(r.message) + '</div>'
+       + '<div class="m">' + esc((r.account ? r.account + ' · ' : '') + r.message) + '</div>'
        + '<div class="b ' + cls + '"><i></i>' + label + '</div></div>';
 }
 
@@ -642,7 +642,6 @@ function renderAccounts(s){
     var bits = [a.uid || ''];
     if (left != null) bits.push('续期权 ' + left + ' 天');
     if (a.needAuth) bits.push('需重新授权');
-    bits.push('同步于 ' + fmtStamp(a.syncedAt));
     var isCur = a.id === cur;
     return '<div class="accrow ' + (isCur ? 'on' : '') + '">'
       + '<span class="ad ' + dot + '"></span>'

@@ -53,7 +53,7 @@ window.fetch = function (u) {
   } else if (u.indexOf('/api/records') === 0) {
     body = {
       records: [
-        { time: '2026-11-22 06:12:03', kind: 'success', message: '签到成功 +100积分 连续18天 总积分1846' },
+        { time: '2026-11-22 06:12:03', kind: 'success', message: '签到成功 +100积分 连续18天 总积分1846', account: '主账号' },
         { time: '2026-11-21 06:31:44', kind: 'already', message: '今日已签到 连续17天 总积分1746' },
         { time: '2026-11-20 06:05:12', kind: 'success', message: '签到成功 +100积分 连续16天 总积分1646' },
         { time: '2026-11-19 06:22:51', kind: 'success', message: '签到成功 +100积分 连续15天 总积分1546' }
